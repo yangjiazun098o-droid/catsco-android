@@ -1222,7 +1222,7 @@ class FinishingInteractionTest {
                     .holdToTalk(VoiceHoldCallbacks(
                         start = { targets.holding = true; phase = VoiceCapture.Recording; true },
                         move = { targets.selected = targets.hit(it) },
-                        release = { destination = targets.hit(it) ?: VoiceDestination.Edit; targets.reset(); phase = null },
+                        release = { destination = targets.release(it); phase = null },
                         cancel = { targets.reset(); phase = null },
                     ), onTap = {}))
                 phase?.let {
@@ -1260,15 +1260,28 @@ class FinishingInteractionTest {
         captureContextMenu("voice-overlay-send-selected")
         press.performTouchInput { up() }
         compose.runOnIdle { assertEquals(VoiceDestination.Send, destination) }
+        compose.runOnIdle { destination = null }
+        press.performTouchInput { down(center) }
+        compose.waitUntil(4_000) { phase == VoiceCapture.Recording }
+        val cancel = compose.onNodeWithText("取消").fetchSemanticsNode().boundsInRoot.center - origin
+        press.performTouchInput { moveTo(cancel) }
+        compose.onNodeWithText("松开取消").assertIsDisplayed()
+        compose.runOnIdle { assertNull(destination) }
+        press.performTouchInput { up() }
+        compose.runOnIdle {
+            assertEquals(VoiceDestination.Cancel, destination)
+            assertNull(phase)
+        }
         assertEquals("中🐈", "中🐈文".takeVoiceCharacters(2))
     }
 
     @Test fun voiceTimerShowsTheRecordedDurationDuringFinalization() {
         var phase by mutableStateOf(VoiceCapture.Recording)
         val targets = VoiceDropTargets().apply { holding = true }
+        var canceled = false
         show {
             VoiceInputOverlay(phase, "转写中的文字", 0f, VoiceCharacterLimit, null, true,
-                targets, {}, {}, startedAt = 2_000L, stoppedAt = 3_607_000L)
+                targets, {}, { canceled = true }, startedAt = 2_000L, stoppedAt = 3_607_000L)
         }
         val transcript = compose.onNodeWithText("转写中的文字")
         val initialBounds = transcript.fetchSemanticsNode().boundsInRoot
@@ -1277,6 +1290,8 @@ class FinishingInteractionTest {
         compose.runOnIdle { phase = VoiceCapture.Finalizing }
         compose.onNodeWithText("正在完成转写… · 1:00:05").assertIsDisplayed()
         assertEquals(initialBounds, transcript.fetchSemanticsNode().boundsInRoot)
+        compose.onNodeWithText("取消").assertHasClickAction().performClick()
+        compose.runOnIdle { assertTrue(canceled) }
     }
 
     @Test fun sendButtonDismissesTheKeyboardAndClearsInputFocus() {

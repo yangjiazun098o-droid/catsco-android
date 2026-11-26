@@ -888,24 +888,27 @@ class WorkspaceViewModel internal constructor(application: Application, private 
                 val transcript = VoiceTranscription(live).recognize(session, stop, limit,
                     onAudioReady = {
                         mutable.update {
-                            if (it.voiceCapture == VoiceCapture.Connecting) {
+                            if (voiceStop === stop && it.voiceCapture == VoiceCapture.Connecting) {
                                 it.copy(voiceCapture = VoiceCapture.Recording, voiceStartedAt = SystemClock.elapsedRealtime())
                             } else it
                         }
                     },
                     onAudioStopped = {
                         mutable.update {
-                            if (it.voiceStartedAt != null && it.voiceStoppedAt == null) it.copy(voiceStoppedAt = SystemClock.elapsedRealtime())
+                            if (voiceStop === stop && it.voiceStartedAt != null && it.voiceStoppedAt == null) it.copy(voiceStoppedAt = SystemClock.elapsedRealtime())
                             else it
                         }
                     },
-                    onLevel = { level -> mutable.update { if (it.voiceCapture == VoiceCapture.Recording) it.copy(voiceLevel = level) else it } },
-                    onText = { text -> mutable.update { it.copy(voicePreview = text) } },
+                    onLevel = { level ->
+                        if (voiceStop === stop) mutable.update { if (it.voiceCapture == VoiceCapture.Recording) it.copy(voiceLevel = level) else it }
+                    },
+                    onText = { text -> if (voiceStop === stop) mutable.update { it.copy(voicePreview = text) } },
                 )
-                finishVoiceInput(transcript)
+                if (voiceStop === stop) finishVoiceInput(transcript)
             } catch (canceled: CancellationException) {
                 throw canceled
             } catch (failure: Exception) {
+                if (voiceStop !== stop) return@launch
                 val warning = when (failure) {
                     is SecurityException -> "请在系统设置中允许 CatsCo 使用麦克风。"
                     is VoiceTranscriptionFailure -> failure.message
@@ -923,6 +926,10 @@ class WorkspaceViewModel internal constructor(application: Application, private 
     }
 
     internal fun completeVoiceInput(destination: VoiceDestination) {
+        if (destination == VoiceDestination.Cancel) {
+            discardVoiceInput()
+            return
+        }
         val state = mutable.value
         if (state.voiceCapture == null || voiceDestination != null) return
         voiceDestination = destination
@@ -976,12 +983,13 @@ class WorkspaceViewModel internal constructor(application: Application, private 
 
     fun discardVoiceInput() {
         if (voiceInputTarget == null) return
-        voiceJob?.cancel()
+        val recording = voiceJob
         voiceJob = null
         voiceStop = null
         voiceInputTarget = null
         voiceDestination = null
         voiceTaskTitle = ""
+        recording?.cancel()
         mutable.update {
             it.copy(voiceCapture = null, voicePreview = "", voiceLevel = 0f, voiceWarning = null,
                 voiceStartedAt = null, voiceStoppedAt = null)

@@ -30,7 +30,7 @@ import org.json.JSONObject
 import kotlin.math.sqrt
 
 enum class VoiceCapture { Connecting, Recording, Finalizing, Ready }
-internal enum class VoiceDestination { Edit, Send }
+internal enum class VoiceDestination { Cancel, Edit, Send }
 
 internal const val VoiceCharacterLimit = 4_000
 

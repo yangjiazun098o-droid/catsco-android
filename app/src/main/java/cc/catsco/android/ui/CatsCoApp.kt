@@ -63,7 +63,6 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.tooling.preview.Preview
 import cc.catsco.android.*
 import cc.catsco.android.R
-import cc.catsco.android.data.VoiceDestination
 import cc.catsco.android.data.isImageAttachment
 import cc.catsco.core.*
 import kotlinx.coroutines.delay
@@ -671,11 +670,7 @@ internal fun workspaceBackdropBlur(drawer: DrawerState, drawerWidth: Int, agentB
                         voiceHold = VoiceHoldCallbacks(
                             start = { startVoice().also { voiceTargets.holding = it } },
                             move = { voiceTargets.selected = voiceTargets.hit(it) },
-                            release = {
-                                val destination = voiceTargets.hit(it) ?: VoiceDestination.Edit
-                                voiceTargets.reset()
-                                model.completeVoiceInput(destination)
-                            },
+                            release = { model.completeVoiceInput(voiceTargets.release(it)) },
                             cancel = { voiceTargets.reset(); model.discardVoiceInput() },
                         ),
                     )

@@ -116,20 +116,25 @@ internal fun Modifier.holdToTalk(callbacks: VoiceHoldCallbacks, onTap: () -> Uni
 }
 
 internal class VoiceDropTargets {
+    var cancel: Rect? = null
     var edit: Rect? = null
     var send: Rect? = null
     var selected by mutableStateOf<VoiceDestination?>(null)
     var holding by mutableStateOf(false)
 
     fun hit(position: Offset): VoiceDestination? = when {
+        cancel?.contains(position) == true -> VoiceDestination.Cancel
         send?.contains(position) == true -> VoiceDestination.Send
         edit?.contains(position) == true -> VoiceDestination.Edit
         else -> null
     }
 
+    fun release(position: Offset): VoiceDestination = (hit(position) ?: VoiceDestination.Edit).also { reset() }
+
     fun reset() {
         holding = false
         selected = null
+        cancel = null
         edit = null
         send = null
     }
@@ -193,30 +198,32 @@ internal fun VoiceInputOverlay(
                 height = if (compact) 36.dp else 56.dp)
             VoiceRecordingTimer(startedAt, stoppedAt, status.takeIf { preview.isNotBlank() })
             Spacer(Modifier.height(if (compact) 8.dp else 12.dp))
-            // Keep the wave and timer anchored while the actions fade during finalization.
-            Column(Modifier.fillMaxWidth().height(62.dp)) {
-                AnimatedVisibility(visible = !finishing,
-                    enter = fadeIn(tween(115)), exit = fadeOut(tween(85))) {
-                    val tappable = interactive && !finishing && !targets.holding
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                        VoiceTarget("编辑", targets.selected == VoiceDestination.Edit, true, tappable,
-                            Modifier.weight(1f).onGloballyPositioned { if (interactive && !finishing) targets.edit = it.boundsInRoot() }) {
+            // Keep Cancel available in the same position while the other actions fade.
+            val tappable = interactive && !targets.holding
+            val cancelSelected = targets.selected == VoiceDestination.Cancel
+            Row(Modifier.fillMaxWidth().height(62.dp), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                VoiceTarget(if (cancelSelected) "松开取消" else "取消", cancelSelected, true, tappable,
+                    Modifier.weight(1f).onGloballyPositioned {
+                        if (interactive) targets.cancel = it.boundsInRoot()
+                    }, onClick = onCancel)
+                Box(Modifier.weight(1f)) {
+                    AnimatedVisibility(visible = !finishing, enter = fadeIn(tween(115)), exit = fadeOut(tween(85))) {
+                        VoiceTarget("编辑", targets.selected == VoiceDestination.Edit, true, tappable && !finishing,
+                            Modifier.fillMaxWidth().onGloballyPositioned { if (interactive && !finishing) targets.edit = it.boundsInRoot() }) {
                             onComplete(VoiceDestination.Edit)
                         }
-                        VoiceTarget("发送", canSend && targets.selected == VoiceDestination.Send, canSend, tappable,
-                            Modifier.weight(1f).onGloballyPositioned {
+                    }
+                }
+                Box(Modifier.weight(1f)) {
+                    AnimatedVisibility(visible = !finishing, enter = fadeIn(tween(115)), exit = fadeOut(tween(85))) {
+                        VoiceTarget("发送", canSend && targets.selected == VoiceDestination.Send, canSend, tappable && !finishing,
+                            Modifier.fillMaxWidth().onGloballyPositioned {
                                 if (interactive && !finishing) targets.send = if (canSend) it.boundsInRoot() else null
                             }) { onComplete(VoiceDestination.Send) }
                     }
                 }
             }
         }
-        if (interactive && !finishing && !targets.holding) Text(
-            "取消", Modifier.align(Alignment.BottomCenter).safeDrawingPadding()
-                .padding(bottom = if (compact) 4.dp else 40.dp)
-                .clickable(role = Role.Button, onClick = onCancel).padding(12.dp),
-            color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium,
-        )
     }
 }
 
