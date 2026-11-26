@@ -108,8 +108,8 @@ internal fun NativeSettings(
                             horizontalArrangement = Arrangement.spacedBy(CatsCoMobileSpec.settingsLabelGap),
                         ) {
                             Icon(painterResource(R.drawable.e_people), null, Modifier.size(CatsCoMobileSpec.settingsIconSize))
-                            Text(SwitchAccountTitle, Modifier.weight(1f), fontSize = CatsCoMobileSpec.settingsText)
-                            Icon(painterResource(R.drawable.e_next), null, Modifier.size(CatsCoMobileSpec.settingsIconSize))
+                            Text(SwitchAccountTitle, Modifier.weight(1f), fontSize = CatsCoMobileSpec.settingsText, lineHeight = 24.sp)
+                            Icon(painterResource(R.drawable.e_chevron_right), null, Modifier.size(CatsCoMobileSpec.actionIconSize))
                         }
                         HorizontalDivider(Modifier.padding(horizontal = 16.dp), thickness = .5.dp)
                     }

@@ -97,7 +97,7 @@ class FinishingInteractionTest {
         }
         fun openAccountSwitcher() {
             compose.runOnIdle { model.navigate("settings") }
-            compose.onNodeWithTag("settings-list").performScrollToNode(hasText(SwitchAccountTitle))
+            compose.onNodeWithTag("settings-list").performScrollToNode(hasText("退出登录"))
             val switchAccount = compose.onNodeWithText(SwitchAccountTitle)
             val signOut = compose.onNodeWithText("退出登录")
             assertTrue(switchAccount.fetchSemanticsNode().boundsInRoot.top < signOut.fetchSemanticsNode().boundsInRoot.top)
