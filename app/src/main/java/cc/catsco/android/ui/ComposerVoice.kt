@@ -38,6 +38,7 @@ import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -116,25 +117,26 @@ internal fun Modifier.holdToTalk(callbacks: VoiceHoldCallbacks, onTap: () -> Uni
 }
 
 internal class VoiceDropTargets {
-    var cancel: Rect? = null
     var edit: Rect? = null
     var send: Rect? = null
     var selected by mutableStateOf<VoiceDestination?>(null)
     var holding by mutableStateOf(false)
 
     fun hit(position: Offset): VoiceDestination? = when {
-        cancel?.contains(position) == true -> VoiceDestination.Cancel
         send?.contains(position) == true -> VoiceDestination.Send
         edit?.contains(position) == true -> VoiceDestination.Edit
         else -> null
     }
 
-    fun release(position: Offset): VoiceDestination = (hit(position) ?: VoiceDestination.Edit).also { reset() }
+    fun release(position: Offset): VoiceDestination {
+        val destination = hit(position)?.takeIf { it == selected } ?: VoiceDestination.Cancel
+        reset()
+        return destination
+    }
 
     fun reset() {
         holding = false
         selected = null
-        cancel = null
         edit = null
         send = null
     }
@@ -179,9 +181,14 @@ internal fun VoiceInputOverlay(
                 })
         }
         // Existing drag events stay with the composer. New touches hit this layer.
-        if (interactive) Box(Modifier.matchParentSize().pointerInput(Unit) {
-            awaitEachGesture { awaitFirstDown().consume() }
-        })
+        if (interactive) {
+            val backgroundTouch = if (targets.holding) Modifier.pointerInput(Unit) {
+                awaitEachGesture { awaitFirstDown().consume() }
+            } else Modifier.clickable(
+                interactionSource = null, indication = null, onClickLabel = "取消语音输入", onClick = onCancel,
+            ).testTag("voice-dismiss-area")
+            Box(Modifier.matchParentSize().then(backgroundTouch))
+        }
         Column(
             Modifier.align(Alignment.BottomCenter).fillMaxWidth().safeDrawingPadding()
                 .padding(horizontal = 24.dp).padding(bottom = if (compact) 48.dp else 90.dp),
@@ -198,26 +205,17 @@ internal fun VoiceInputOverlay(
                 height = if (compact) 36.dp else 56.dp)
             VoiceRecordingTimer(startedAt, stoppedAt, status.takeIf { preview.isNotBlank() })
             Spacer(Modifier.height(if (compact) 8.dp else 12.dp))
-            // Keep Cancel available in the same position while the other actions fade.
-            val tappable = interactive && !targets.holding
-            val cancelSelected = targets.selected == VoiceDestination.Cancel
-            Row(Modifier.fillMaxWidth().height(62.dp), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                VoiceTarget(if (cancelSelected) "松开取消" else "取消", cancelSelected, true, tappable,
-                    Modifier.weight(1f).onGloballyPositioned {
-                        if (interactive) targets.cancel = it.boundsInRoot()
-                    }, onClick = onCancel)
-                Column(Modifier.weight(1f)) {
-                    AnimatedVisibility(visible = !finishing, enter = fadeIn(tween(115)), exit = fadeOut(tween(85))) {
-                        VoiceTarget("编辑", targets.selected == VoiceDestination.Edit, true, tappable && !finishing,
-                            Modifier.fillMaxWidth().onGloballyPositioned { if (interactive && !finishing) targets.edit = it.boundsInRoot() }) {
+            // Reserve the action row while transcription finishes so the timer stays anchored.
+            Column(Modifier.fillMaxWidth().height(62.dp)) {
+                AnimatedVisibility(visible = !finishing, enter = fadeIn(tween(115)), exit = fadeOut(tween(85))) {
+                    val tappable = interactive && !targets.holding && !finishing
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                        VoiceTarget("编辑", targets.selected == VoiceDestination.Edit, true, tappable,
+                            Modifier.weight(1f).onGloballyPositioned { if (interactive && !finishing) targets.edit = it.boundsInRoot() }) {
                             onComplete(VoiceDestination.Edit)
                         }
-                    }
-                }
-                Column(Modifier.weight(1f)) {
-                    AnimatedVisibility(visible = !finishing, enter = fadeIn(tween(115)), exit = fadeOut(tween(85))) {
-                        VoiceTarget("发送", canSend && targets.selected == VoiceDestination.Send, canSend, tappable && !finishing,
-                            Modifier.fillMaxWidth().onGloballyPositioned {
+                        VoiceTarget("发送", canSend && targets.selected == VoiceDestination.Send, canSend, tappable,
+                            Modifier.weight(1f).onGloballyPositioned {
                                 if (interactive && !finishing) targets.send = if (canSend) it.boundsInRoot() else null
                             }) { onComplete(VoiceDestination.Send) }
                     }
