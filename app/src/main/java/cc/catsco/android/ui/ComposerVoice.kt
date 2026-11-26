@@ -206,7 +206,7 @@ internal fun VoiceInputOverlay(
                     Modifier.weight(1f).onGloballyPositioned {
                         if (interactive) targets.cancel = it.boundsInRoot()
                     }, onClick = onCancel)
-                Box(Modifier.weight(1f)) {
+                Column(Modifier.weight(1f)) {
                     AnimatedVisibility(visible = !finishing, enter = fadeIn(tween(115)), exit = fadeOut(tween(85))) {
                         VoiceTarget("编辑", targets.selected == VoiceDestination.Edit, true, tappable && !finishing,
                             Modifier.fillMaxWidth().onGloballyPositioned { if (interactive && !finishing) targets.edit = it.boundsInRoot() }) {
@@ -214,7 +214,7 @@ internal fun VoiceInputOverlay(
                         }
                     }
                 }
-                Box(Modifier.weight(1f)) {
+                Column(Modifier.weight(1f)) {
                     AnimatedVisibility(visible = !finishing, enter = fadeIn(tween(115)), exit = fadeOut(tween(85))) {
                         VoiceTarget("发送", canSend && targets.selected == VoiceDestination.Send, canSend, tappable && !finishing,
                             Modifier.fillMaxWidth().onGloballyPositioned {
