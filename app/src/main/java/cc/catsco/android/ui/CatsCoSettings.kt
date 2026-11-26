@@ -3,7 +3,9 @@ package cc.catsco.android.ui
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -19,12 +21,17 @@ import androidx.compose.ui.unit.sp
 import cc.catsco.android.BuildConfig
 import cc.catsco.android.R
 import cc.catsco.android.WorkspaceState
+import cc.catsco.android.canChangeAccount
+import cc.catsco.android.data.SavedAccount
+import cc.catsco.android.data.SavedAccountLimit
 import coil.ImageLoader
 
 internal data class SettingsEntry(val label: String, val icon: Int? = null, val value: String? = null,
     val action: String? = label, val options: List<Pair<String, String>> = emptyList())
 
 internal const val HiddenTasksSettingsLabel = "本机隐藏的任务"
+internal const val SwitchAccountTitle = "切换账号"
+internal const val AddAccountTitle = "添加账号"
 
 @Composable
 internal fun NativeSettings(
@@ -52,11 +59,12 @@ internal fun NativeSettings(
         }
 
         item(key = "account-services") {
-            SettingsGroup("账号与服务", listOf(
-                SettingsEntry("套餐与权益", R.drawable.e_sparkle),
-                SettingsEntry("模型用量", R.drawable.e_chart),
-                SettingsEntry("模型访问凭证", R.drawable.e_key),
-            ), open)
+            SettingsGroup("账号与服务", buildList {
+                if (!state.preview) add(SettingsEntry(SwitchAccountTitle, R.drawable.e_people))
+                add(SettingsEntry("套餐与权益", R.drawable.e_sparkle))
+                add(SettingsEntry("模型用量", R.drawable.e_chart))
+                add(SettingsEntry("模型访问凭证", R.drawable.e_key))
+            }, open)
         }
         item(key = "preferences") {
             SettingsGroup("应用偏好", buildList {
@@ -103,6 +111,66 @@ internal fun NativeSettings(
                 Spacer(Modifier.weight(1f))
                 Text(BuildConfig.VERSION_NAME, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
+        }
+    }
+}
+
+@Composable
+internal fun SavedAccountsScreen(
+    state: WorkspaceState,
+    imageLoader: ImageLoader,
+    onSelect: (SavedAccount) -> Unit,
+    onAdd: () -> Unit,
+) {
+    Column(
+        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Surface(
+            Modifier.fillMaxWidth(), shape = CatsCoMobileSpec.settingsGroupShape,
+            color = MaterialTheme.colorScheme.surface,
+            border = BorderStroke(.5.dp, MaterialTheme.colorScheme.outlineVariant),
+        ) {
+            Column {
+                state.savedAccounts.forEachIndexed { index, account ->
+                    if (index > 0) HorizontalDivider(Modifier.padding(horizontal = 16.dp), thickness = .5.dp)
+                    val selected = account.matches(state.session)
+                    Row(
+                        Modifier.fillMaxWidth().heightIn(min = 64.dp)
+                            .then(if (state.canChangeAccount && !selected) Modifier.catsCoActionClickable { onSelect(account) } else Modifier)
+                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        CatsCoAccountAvatar(state.session.takeIf { selected }, imageLoader, Modifier.size(40.dp))
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                            Text(account.name, fontSize = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(
+                                "${account.server.value.removePrefix("https://")} · ID ${account.userId}",
+                                fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1, overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        if (selected) Text("当前账号", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp)
+                    }
+                }
+                if (state.savedAccounts.size < SavedAccountLimit) {
+                    if (state.savedAccounts.isNotEmpty()) HorizontalDivider(Modifier.padding(horizontal = 16.dp), thickness = .5.dp)
+                    Row(
+                        Modifier.fillMaxWidth().heightIn(min = CatsCoMobileSpec.settingsRowHeight)
+                            .then(if (state.canChangeAccount) Modifier.catsCoActionClickable(onClick = onAdd) else Modifier)
+                            .padding(horizontal = 16.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(painterResource(R.drawable.e_add), null, Modifier.size(CatsCoMobileSpec.settingsIconSize))
+                        Text(AddAccountTitle, fontSize = CatsCoMobileSpec.settingsText)
+                    }
+                }
+            }
+        }
+        state.error?.let {
+            Text(it, Modifier.padding(horizontal = 16.dp), fontSize = 13.sp, color = MaterialTheme.colorScheme.error)
         }
     }
 }

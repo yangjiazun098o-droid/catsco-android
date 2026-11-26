@@ -314,7 +314,8 @@ internal fun workspaceBackdropBlur(drawer: DrawerState, drawerWidth: Int, agentB
         if (selectedConversationIds.isNotEmpty()) selectedConversationIds = selectedConversationIds.intersect(
             historySections.values.flatten().mapTo(mutableSetOf()) { it.id })
     }
-    val titles = mapOf("home" to "新任务", "skills" to "SkillHub", "apps" to "应用", "settings" to "设置", "wallpaper" to "会话壁纸")
+    val titles = mapOf("home" to "新任务", "skills" to "SkillHub", "apps" to "应用", "settings" to "设置", "wallpaper" to "会话壁纸",
+        "accounts" to SwitchAccountTitle, "add-account" to AddAccountTitle)
     val drawerVisible by remember(drawer) { derivedStateOf {
         drawer.isOpen || drawer.targetValue == DrawerValue.Open ||
             (drawerWidth > 0 && drawer.currentOffset.isFinite() && drawer.currentOffset > -drawerWidth + .5f)
@@ -647,7 +648,9 @@ internal fun workspaceBackdropBlur(drawer: DrawerState, drawerWidth: Int, agentB
                     }
                 }
             }, snackbarHost = {
-                WorkspaceErrorFeedback(state.error, model::consumeError)
+                if (state.page != "accounts" && state.page != "add-account") {
+                    WorkspaceErrorFeedback(state.error, model::consumeError)
+                }
             }, bottomBar = {
                 if (state.page == "home" || state.page.startsWith("chat/")) pageStates.SaveableStateProvider("composer:${state.page}") {
                     Composer(
@@ -782,6 +785,8 @@ internal fun workspaceBackdropBlur(drawer: DrawerState, drawerWidth: Int, agentB
                     when (state.page) {
                         "home" -> Unit
                         "wallpaper" -> WallpaperSettings(wallpaper)
+                        "accounts" -> SavedAccountsScreen(state, model.accountImages, model::switchAccount) { model.navigate("add-account") }
+                        "add-account" -> Login(state, model, addingAccount = true)
                         "appearance" -> CompositionLocalProvider(LocalConversationBubbleTones provides bubbleTones) {
                             PersonalizationSettings(state.appearance, wallpaper, model::appearance,
                                 onWallpaper = { model.navigate("wallpaper") },
@@ -794,6 +799,7 @@ internal fun workspaceBackdropBlur(drawer: DrawerState, drawerWidth: Int, agentB
                         "settings" -> NativeSettings(state, model.accountImages, hasHiddenTasks = hiddenConversationIds.isNotEmpty()) { entry ->
                             when (entry) {
                                 "logout" -> dialog = "logout"
+                                SwitchAccountTitle -> model.navigate("accounts")
                                 "检查更新" -> checkForUpdate()
                                 HiddenTasksSettingsLabel -> showHiddenTasks = true
                                 "反馈" -> {
@@ -911,7 +917,11 @@ internal fun workspaceBackdropBlur(drawer: DrawerState, drawerWidth: Int, agentB
             confirmButton = { CatsCoSecondaryButton(onClick = { model.acknowledgeTaskCreation(); dialog = null }) { Text("重新创建") } },
             dismissButton = { CatsCoSecondaryButton(onClick = { dialog = null; model.refresh() }) { Text("先刷新历史") } })
     } else dialog?.let { message -> CatsCoAlertDialog(onDismissRequest = { dialog = null }, title = { Text(if (message == "logout") "退出登录？" else "CatsCo") },
-        text = { Text(if (message == "logout") "会清除本机登录凭证和当前输入内容。" else message) },
+        text = { Text(when {
+            message != "logout" -> message
+            state.savedAccounts.size > 1 -> "会清除当前账号的本机登录凭证和草稿，然后切换到另一个账号。"
+            else -> "会清除本机登录凭证和当前输入内容。"
+        }) },
         confirmButton = { CatsCoSecondaryButton(onClick = { if (message == "logout") model.logout(); dialog = null }) { Text("确定") } },
         dismissButton = if (message == "logout") { { CatsCoSecondaryButton(onClick = { dialog = null }) { Text("取消") } } } else null) }
 
@@ -1005,16 +1015,17 @@ internal fun workspaceBackdropBlur(drawer: DrawerState, drawerWidth: Int, agentB
     }
 }
 
-@Composable private fun Login(state: WorkspaceState, model: WorkspaceViewModel) {
+@Composable private fun Login(state: WorkspaceState, model: WorkspaceViewModel, addingAccount: Boolean = false) {
     CatsCoAuthScreen(
         state = state,
-        initialServer = model.serverAddress,
+        initialServer = if (addingAccount) state.session?.server?.value ?: model.serverAddress else model.serverAddress,
         onDismissFeedback = model::dismissError,
         onLogin = model::login,
         onRegister = model::register,
         onResetPassword = model::resetPassword,
         onSendCode = model::sendCode,
-        onPreview = if (DebugEntry.available) ({ model.enterPreview() }) else null,
+        onPreview = if (!addingAccount && DebugEntry.available) ({ model.enterPreview() }) else null,
+        addingAccount = addingAccount,
     )
 }
 

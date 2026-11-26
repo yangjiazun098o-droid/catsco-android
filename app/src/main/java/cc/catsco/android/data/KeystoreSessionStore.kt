@@ -5,16 +5,24 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
 import cc.catsco.core.*
+import org.json.JSONArray
 import org.json.JSONObject
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
 import java.security.KeyStore
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
+internal const val SavedAccountLimit = 2
+
+data class SavedAccount(val server: ServerAddress, val userId: String, val name: String) {
+    fun matches(session: Session?) = session != null && session.server == server && session.userId == userId
+}
+
+internal fun Session.accountSummary() = SavedAccount(server, userId, name)
+
 class KeystoreSessionStore(context: Context) : SessionStore {
+    private companion object { val lock = Any() }
     private val prefs = context.getSharedPreferences("encrypted_session", Context.MODE_PRIVATE)
     private val alias = "catsco.session.v1"
     private fun key(): SecretKey {
@@ -24,29 +32,67 @@ class KeystoreSessionStore(context: Context) : SessionStore {
                 .setBlockModes(KeyProperties.BLOCK_MODE_GCM).setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).build())
         }.generateKey()
     }
-    override fun read(): Session? {
-        val raw = prefs.getString("value", null) ?: return null
+    override fun read(): Session? = readAccounts().firstOrNull()
+
+    internal fun readAccounts(): List<Session> = synchronized(lock) { readLocked() }
+
+    private fun readLocked(): List<Session> {
+        val raw = prefs.getString("value", null) ?: return emptyList()
         return try {
             val parts = raw.split(':')
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(128, Base64.decode(parts[0], Base64.NO_WRAP)))
             val json = JSONObject(String(cipher.doFinal(Base64.decode(parts[1], Base64.NO_WRAP)), Charsets.UTF_8))
-            Session(ServerAddress.parse(json.getString("server")), json.getString("token"), json.getString("uid"), json.getString("name"), json.optString("avatar_url"))
-        } catch (_: Exception) { clear(); null }
+            val accounts = json.optJSONArray("accounts")
+            if (accounts == null) listOf(decodeSession(json)) // Pre-switching builds stored a single session.
+            else List(accounts.length()) { decodeSession(accounts.getJSONObject(it)) }.take(SavedAccountLimit)
+        } catch (_: Exception) {
+            // Leave the ciphertext in place if Keystore or preference access is temporarily unavailable.
+            emptyList()
+        }
     }
-    private fun seal(session: Session): String {
-        val json = JSONObject().put("server", session.server.value).put("token", session.token).put("uid", session.userId).put("name", session.name).put("avatar_url", session.avatarUrl)
+
+    private fun decodeSession(json: JSONObject) = Session(ServerAddress.parse(json.getString("server")),
+        json.getString("token"), json.getString("uid"), json.getString("name"), json.optString("avatar_url"))
+
+    private fun seal(accounts: List<Session>): String {
+        val entries = JSONArray()
+        for (session in accounts) {
+            entries.put(JSONObject().put("server", session.server.value).put("token", session.token)
+                .put("uid", session.userId).put("name", session.name).put("avatar_url", session.avatarUrl))
+        }
+        val json = JSONObject().put("accounts", entries)
         val cipher = Cipher.getInstance("AES/GCM/NoPadding").apply { init(Cipher.ENCRYPT_MODE, key()) }
         val encrypted = cipher.doFinal(json.toString().toByteArray(Charsets.UTF_8))
         return Base64.encodeToString(cipher.iv, Base64.NO_WRAP) + ":" + Base64.encodeToString(encrypted, Base64.NO_WRAP)
     }
-    override fun write(session: Session) {
-        check(prefs.edit().putString("value", seal(session)).commit()) { "无法保存登录状态。" }
+    private fun writeLocked(accounts: List<Session>): List<Session> {
+        val editor = prefs.edit()
+        if (accounts.isEmpty()) editor.remove("value") else editor.putString("value", seal(accounts))
+        check(editor.commit()) { "无法保存登录状态。" }
+        return accounts
     }
-    suspend fun save(session: Session) {
-        // Cancellation during encryption must not put an old token back after logout.
-        val value = withContext(Dispatchers.IO) { seal(session) }
-        prefs.edit().putString("value", value).apply()
+
+    override fun write(session: Session) { activate(session) }
+
+    internal fun activate(session: Session): List<Session> = synchronized(lock) {
+        val other = readLocked().filterNot { session.accountSummary().matches(it) }
+        require(other.size < SavedAccountLimit) { "本机最多保存两个账号，请先退出一个账号。" }
+        writeLocked(listOf(session) + other)
     }
-    override fun clear() { check(prefs.edit().clear().commit()) { "无法清除登录状态。" } }
+
+    internal fun updateActive(session: Session): List<Session> = synchronized(lock) {
+        val accounts = readLocked()
+        val current = accounts.firstOrNull()
+        if (!session.accountSummary().matches(current) || current?.token != session.token) accounts
+        else if (current == session) accounts else writeLocked(listOf(session) + accounts.drop(1))
+    }
+
+    internal fun remove(session: Session): List<Session> = synchronized(lock) {
+        val accounts = readLocked()
+        val remaining = accounts.filterNot { session.accountSummary().matches(it) && it.token == session.token }
+        if (remaining == accounts) accounts else writeLocked(remaining)
+    }
+
+    override fun clear() { synchronized(lock) { writeLocked(emptyList()) } }
 }

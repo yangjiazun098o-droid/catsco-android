@@ -60,6 +60,7 @@ internal fun CatsCoAuthScreen(
     onResetPassword: (String, String, String, String, () -> Unit) -> Unit,
     onSendCode: (String, String, Boolean, () -> Unit) -> Unit,
     onPreview: (() -> Unit)? = null,
+    addingAccount: Boolean = false,
 ) {
     var mode by rememberSaveable { mutableStateOf(AuthMode.Login) }
     var account by rememberSaveable { mutableStateOf("") }
@@ -143,10 +144,11 @@ internal fun CatsCoAuthScreen(
     }
     BackHandler(enabled = mode != AuthMode.Login && !serverOpen && !state.busy) { changeMode(AuthMode.Login) }
     Box(Modifier.fillMaxSize().background(background).testTag("auth-screen")) {
-        AuthFlowBackground(!imeVisible && focused == null && !serverOpen && !state.busy, dark, Modifier.fillMaxSize())
-        Box(Modifier.fillMaxSize().systemBarsPadding().displayCutoutPadding()) {
+        if (!addingAccount) AuthFlowBackground(!imeVisible && focused == null && !serverOpen && !state.busy, dark, Modifier.fillMaxSize())
+        Box(Modifier.fillMaxSize().then(if (addingAccount) Modifier else Modifier.systemBarsPadding().displayCutoutPadding())) {
             Column(
-                Modifier.fillMaxSize().imePadding().verticalScroll(scroll).padding(start = 16.dp, end = 16.dp, top = 116.dp, bottom = 24.dp),
+                Modifier.fillMaxSize().imePadding().verticalScroll(scroll)
+                    .padding(start = 16.dp, end = 16.dp, top = if (addingAccount) 16.dp else 116.dp, bottom = 24.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
                 Surface(
@@ -157,8 +159,10 @@ internal fun CatsCoAuthScreen(
                     border = BorderStroke(.5.dp, border), tonalElevation = 0.dp,
                 ) {
                     Column(Modifier.padding(start = 20.dp, end = 20.dp, top = 24.dp, bottom = 12.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                        CatsCoWordmark(Modifier.width(112.dp).height(23.dp))
-                        Spacer(Modifier.height(30.dp))
+                        if (!addingAccount) {
+                            CatsCoWordmark(Modifier.width(112.dp).height(23.dp))
+                            Spacer(Modifier.height(30.dp))
+                        }
                         if (mode == AuthMode.Reset) {
                             Text("验证注册邮箱，设置新密码。", Modifier.fillMaxWidth().padding(bottom = 16.dp), fontSize = 13.sp, lineHeight = 20.sp, color = secondary)
                         }
@@ -231,7 +235,7 @@ internal fun CatsCoAuthScreen(
                                 }
                             }
                         }
-                        FlowRow(Modifier.fillMaxWidth().padding(top = 6.dp), horizontalArrangement = Arrangement.Center, verticalArrangement = Arrangement.Center) {
+                        if (!addingAccount) FlowRow(Modifier.fillMaxWidth().padding(top = 6.dp), horizontalArrangement = Arrangement.Center, verticalArrangement = Arrangement.Center) {
                             Box(Modifier.heightIn(min = 48.dp), contentAlignment = Alignment.Center) {
                                 Text(when (mode) { AuthMode.Login -> "还没有账号？"; AuthMode.Register -> "已有账号？"; AuthMode.Reset -> "想起密码了？" }, color = muted, fontSize = 13.sp)
                             }

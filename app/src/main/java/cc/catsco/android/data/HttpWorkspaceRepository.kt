@@ -28,12 +28,12 @@ class ApiFailure(val status: Int, val detail: String = "") : Exception(when (sta
     else -> detail.ifBlank { "请求失败（$status），请稍后重试。" }
 })
 
-class HttpWorkspaceRepository : WorkspaceRepository {
-    val client = OkHttpClient.Builder()
+class HttpWorkspaceRepository internal constructor(val client: OkHttpClient) : WorkspaceRepository {
+    constructor() : this(OkHttpClient.Builder()
         .followRedirects(false).followSslRedirects(false)
         .retryOnConnectionFailure(false)
         .connectTimeout(15, TimeUnit.SECONDS).readTimeout(45, TimeUnit.SECONDS)
-        .callTimeout(60, TimeUnit.SECONDS).build()
+        .callTimeout(60, TimeUnit.SECONDS).build())
 
     suspend fun api(
         server: ServerAddress,

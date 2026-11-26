@@ -24,11 +24,14 @@ import androidx.compose.ui.unit.dp
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.viewModelScope
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
 import androidx.test.runner.lifecycle.Stage
 import cc.catsco.android.data.MessageTurn
 import cc.catsco.android.data.MessagePresentationCache
+import cc.catsco.android.data.HttpWorkspaceRepository
+import cc.catsco.android.data.KeystoreSessionStore
 import cc.catsco.android.data.chatMessage
 import cc.catsco.android.data.projectMessages
 import cc.catsco.android.data.VoiceCapture
@@ -37,9 +40,13 @@ import cc.catsco.android.data.VoiceDestination
 import cc.catsco.android.data.takeVoiceCharacters
 import cc.catsco.android.ui.*
 import cc.catsco.core.Employee
+import cc.catsco.core.ServerAddress
+import cc.catsco.core.Session
 import dev.chrisbanes.haze.hazeSource
 import dev.chrisbanes.haze.rememberHazeState
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.cancel
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Rule
@@ -48,6 +55,89 @@ import java.io.FileInputStream
 
 class FinishingInteractionTest {
     @get:Rule val compose = createEmptyComposeRule()
+
+    @Test fun twoAccountsSwitchWithoutReloginAndKeepSeparateDrafts() {
+        val server = ServerAddress.parse("https://account-switch.example.test")
+        val first = Session(server, "fixture-first", "11", "账号甲")
+        val second = Session(server, "fixture-second", "22", "账号乙")
+        val logins = java.util.concurrent.atomic.AtomicInteger()
+        val client = okhttp3.OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            val account = if (request.header("Authorization") == "Bearer ${second.token}") second else first
+            var status = 200
+            val content = when (request.url.encodedPath) {
+                "/api/auth/login" -> {
+                    logins.incrementAndGet()
+                    val body = okio.Buffer().apply { request.body?.writeTo(this) }
+                    if (JSONObject(body.readUtf8()).optString("password") == "correct-password") {
+                        """{"uid":22,"token":"fixture-second","name":"账号乙"}"""
+                    } else {
+                        status = 401
+                        "{}"
+                    }
+                }
+                "/api/me" -> """{"uid":${account.userId},"display_name":"${account.name}"}"""
+                "/api/conversations" -> """{"conversations":[{"id":"grp_${account.userId}","name":"${account.name}的任务"}]}"""
+                else -> "{}"
+            }
+            okhttp3.Response.Builder().request(request).protocol(okhttp3.Protocol.HTTP_1_1).code(status)
+                .message("fixture").body(content.toResponseBody()).build()
+        }.build()
+        val vault = KeystoreSessionStore(testApplication)
+        vault.write(first)
+        lateinit var model: WorkspaceViewModel
+        fun waitForAccount(account: Session, draft: String) {
+            compose.waitUntil(8_000) {
+                model.state.value.let {
+                    !it.busy && it.session?.userId == account.userId && it.draft == draft &&
+                        it.workspace.conversations.singleOrNull()?.id == "grp_${account.userId}"
+                }
+            }
+            assertEquals(account.userId, KeystoreSessionStore(testApplication).read()?.userId)
+        }
+        fun openAccountSwitcher() {
+            compose.runOnIdle { model.navigate("settings") }
+            compose.onNodeWithText(SwitchAccountTitle).performClick()
+            compose.onNodeWithText("当前账号").assertIsDisplayed()
+        }
+        try {
+            show {
+                model = remember {
+                    WorkspaceViewModel(testApplication, HttpWorkspaceRepository(client)).apply { foreground(false) }
+                }
+                val state by model.state.collectAsState()
+                key(state.session?.server, state.session?.userId) { CatsCoApp(state, model) }
+            }
+            waitForAccount(first, "")
+            compose.runOnIdle { model.draft("甲的草稿") }
+            openAccountSwitcher()
+            compose.onNodeWithText(AddAccountTitle).performClick()
+            compose.onNodeWithTag("auth-account").performTextInput("second")
+            compose.onNodeWithTag("auth-password").performTextInput("wrong-password")
+            compose.onNodeWithTag("auth-submit").performClick()
+            compose.waitUntil(8_000) { model.state.value.error != null }
+            assertEquals(first.userId, model.state.value.session?.userId)
+            assertEquals(1, vault.readAccounts().size)
+            compose.onNodeWithTag("auth-password").performTextReplacement("correct-password")
+            compose.onNodeWithTag("auth-submit").performClick()
+            waitForAccount(second, "")
+            compose.runOnIdle { model.draft("乙的草稿") }
+            openAccountSwitcher()
+            compose.onNodeWithText(AddAccountTitle).assertDoesNotExist()
+            compose.onNodeWithText(first.name).performClick()
+            waitForAccount(first, "甲的草稿")
+            openAccountSwitcher()
+            compose.onNodeWithText(second.name).performClick()
+            waitForAccount(second, "乙的草稿")
+            assertEquals(2, logins.get())
+            compose.runOnIdle { model.logout() }
+            waitForAccount(first, "甲的草稿")
+            assertEquals(listOf(first.userId), vault.readAccounts().map(Session::userId))
+        } finally {
+            runCatching { model }.getOrNull()?.viewModelScope?.cancel()
+            vault.clear()
+        }
+    }
 
     @Test fun conversationRendersAttachedAndMarkdownImages() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext

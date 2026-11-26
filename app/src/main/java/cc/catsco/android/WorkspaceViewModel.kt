@@ -108,6 +108,7 @@ data class WorkspaceState(
     val awaitingReplyAfter: Map<String, Long> = emptyMap(),
     val conversationFollowups: Map<String, ConversationFollowups> = emptyMap(),
     val restoringSession: Boolean = false,
+    val savedAccounts: List<SavedAccount> = emptyList(),
 )
 
 data class ConversationFollowups(
@@ -126,13 +127,20 @@ internal val WorkspaceState.canSendVoice: Boolean
     get() = draft.isBlank() && attachments.isEmpty() && !sending && !uploading && !busy &&
         !conversationRunning && !taskCreationUncertain && (page != "home" || employeeId.isNotBlank())
 
-class WorkspaceViewModel(application: Application) : AndroidViewModel(application) {
+internal val WorkspaceState.canChangeAccount: Boolean
+    get() = session != null && !preview && !busy && !sending && !uploading &&
+        voiceCapture == null && localFile == null && exportFile == null
+
+private val localAccountPages = setOf("accounts", "add-account")
+
+class WorkspaceViewModel internal constructor(application: Application, private val live: HttpWorkspaceRepository) : AndroidViewModel(application) {
+    constructor(application: Application) : this(application, HttpWorkspaceRepository())
+
     private data class VoiceInputTarget(val generation: Int, val page: String, val employeeId: String)
 
     private val vault = KeystoreSessionStore(application)
     private val storage = AccountStorage(application)
     private val preferences = application.getSharedPreferences("appearance", 0)
-    private val live = HttpWorkspaceRepository()
     private val attachmentFiles = AttachmentFiles(java.io.File(application.cacheDir, "shared-attachments"), live.client)
     val accountImages = coil.ImageLoader.Builder(application)
         .okHttpClient(live.client)
@@ -157,6 +165,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
     private var restoreTaskEmployeeAfterConversation = false
     private var lastTaskEmployeeId = ""
     private var authJob: Job? = null
+    private var restoringSavedAccount = false
     private var screenJob: Job? = null
     private var historyJob: Job? = null
     private var refreshJob: Job? = null
@@ -211,9 +220,10 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                 }
             }
         }
-        authenticate {
-            val saved = withContext(Dispatchers.IO) { vault.read() } ?: return@authenticate
-            activateCachedAccount(saved, coldStart = true)
+        authenticate(restoring = true) {
+            val accounts = withContext(Dispatchers.IO) { vault.readAccounts() }
+            val saved = accounts.firstOrNull() ?: return@authenticate
+            activateCachedAccount(saved, accounts, readCachedAccount(saved), coldStart = true)
             try {
                 establish(saved, resuming = true)
             } catch (error: Exception) {
@@ -226,30 +236,51 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    private fun authenticate(block: suspend () -> Unit) {
-        if (authJob?.isActive == true) return
-        val epoch = generation
+    private fun authenticate(
+        onFailure: ((Exception) -> Unit)? = null,
+        restoring: Boolean = false,
+        replaceRestore: Boolean = false,
+        block: suspend () -> Unit,
+    ) {
+        authJob?.takeIf { it.isActive }?.let { previous ->
+            if (!replaceRestore || !restoringSavedAccount) return
+            authJob = null
+            previous.cancel()
+            mutable.value.session?.let(::synchronizeAccount)
+        }
+        restoringSavedAccount = restoring
         mutable.update { it.copy(busy = true, error = null, notice = null) }
-        authJob = viewModelScope.launch {
+        authJob = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            val owner = coroutineContext[Job]
             try { block() }
             catch (error: CancellationException) { throw error }
-            catch (error: Exception) { if (epoch == generation) report(error) }
-            finally { if (epoch == generation) mutable.update { it.copy(busy = actions.any { action -> action.isActive }, restoringSession = false) } }
+            catch (error: Exception) {
+                if (authJob === owner) {
+                    if (onFailure == null) report(error) else onFailure(error)
+                }
+            } finally {
+                if (authJob === owner) {
+                    authJob = null
+                    restoringSavedAccount = false
+                    mutable.update { it.copy(busy = actions.any { action -> action.isActive }, restoringSession = false) }
+                }
+            }
         }
+        authJob?.start()
     }
 
-    private suspend fun activateCachedAccount(session: Session, coldStart: Boolean) {
-        accountPages.clear()
-        recentHistory.clear()
-        val cached = withContext(Dispatchers.IO) {
-            CachedAccount(storage.cachedWorkspace(session), storage.lastTaskEmployeeId(session),
-                storage.loadNotificationInbox(session, System.currentTimeMillis()), storage.draft(session, "new-task"))
-        }
+    private suspend fun readCachedAccount(session: Session) = withContext(Dispatchers.IO) {
+        CachedAccount(storage.cachedWorkspace(session), storage.lastTaskEmployeeId(session),
+            storage.loadNotificationInbox(session, System.currentTimeMillis()), storage.draft(session, "new-task"))
+    }
+
+    private fun activateCachedAccount(session: Session, accounts: List<Session>, cached: CachedAccount, coldStart: Boolean = false) {
         lastTaskEmployeeId = cached.employeeId
         notificationInbox.value = cached.inbox
         composerDrafts[moduleDraftKey(session, "composer:new-task")] = cached.draft
         val workspace = cached.workspace ?: Workspace()
         mutable.value = WorkspaceState(session = session, workspace = workspace, appearance = mutable.value.appearance,
+            savedAccounts = accounts.map(Session::accountSummary),
             employeeId = workspace.employees.defaultTaskEmployeeId(lastTaskEmployeeId),
             busy = coldStart && cached.workspace == null, restoringSession = coldStart && cached.workspace == null)
         restoreComposer("new-task")
@@ -261,10 +292,16 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
     private suspend fun establish(candidate: Session, resuming: Boolean = false) {
         val session = live.restore(candidate)
         currentCoroutineContext().ensureActive()
-        repository = live
-        if (!resuming || session != candidate) vault.save(session)
-        if (resuming) mutable.update { it.copy(session = session, restoringSession = false) }
-        else activateCachedAccount(session, coldStart = false)
+        if (!resuming) {
+            activateAccount(session)
+            return
+        }
+        val accounts = vault.updateActive(session)
+        mutable.update { it.copy(session = session, savedAccounts = accounts.map(Session::accountSummary), restoringSession = false) }
+        synchronizeAccount(session)
+    }
+
+    private fun synchronizeAccount(session: Session) {
         refresh()
         if (active) {
             channel.connect(session)
@@ -272,9 +309,43 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    fun login(server: String, account: String, password: String) = authenticate {
-        require(account.isNotBlank() && password.isNotBlank()) { "请填写账号和密码。" }
-        establish(live.login(ServerAddress.parse(server), account, password))
+    private suspend fun activateAccount(session: Session) {
+        persistComposer()
+        val flushed = CompletableDeferred<Unit>()
+        accountCacheWrites.send(AccountCacheWrite(session, {}, flushed))
+        flushed.await()
+        val cached = readCachedAccount(session)
+        currentCoroutineContext().ensureActive()
+        val accounts = vault.activate(session)
+        resetWorkspace(keepAuthentication = true)
+        activateCachedAccount(session, accounts, cached)
+        synchronizeAccount(session)
+    }
+
+    private fun accountChangeError(error: Exception) {
+        mutable.update { it.copy(error = operationErrorMessage(error)) }
+    }
+
+    fun login(server: String, account: String, password: String) {
+        val initial = mutable.value
+        val adding = initial.page == "add-account"
+        if (initial.session != null && (!adding || !initial.canChangeAccount || initial.savedAccounts.size >= SavedAccountLimit)) return
+        authenticate(onFailure = if (adding) ::accountChangeError else null, replaceRestore = adding) {
+            require(account.isNotBlank() && password.isNotBlank()) { "请填写账号和密码。" }
+            val candidate = live.login(ServerAddress.parse(server), account, password)
+            require(!adding || !candidate.accountSummary().matches(initial.session)) { "这是当前账号，请填写另一个账号。" }
+            establish(candidate)
+        }
+    }
+
+    fun switchAccount(account: SavedAccount) {
+        val state = mutable.value
+        if (!state.canChangeAccount || account.matches(state.session)) return
+        authenticate(onFailure = ::accountChangeError, replaceRestore = true) {
+            val target = withContext(Dispatchers.IO) { vault.readAccounts().firstOrNull(account::matches) }
+                ?: error("这个账号需要重新登录。")
+            activateAccount(target)
+        }
     }
 
     fun sendCode(server: String, email: String, reset: Boolean, onSent: () -> Unit = {}) = authenticate {
@@ -304,7 +375,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun enterPreview() {
         val preview = DebugEntry.repository() ?: return
-        logout()
+        resetWorkspace()
         repository = preview
         authenticate {
             val session = preview.login(ServerAddress.parse("https://app.catsco.cc"), "", "")
@@ -314,8 +385,31 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun logout(message: String? = null, keepAccountData: Boolean = false) {
-        TaskOutcomeReminders.cancel(getApplication())
+        val state = mutable.value
+        val current = state.session
+        val otherAccounts = try {
+            if (current != null && !state.preview) vault.remove(current) else vault.readAccounts()
+        } catch (error: Exception) {
+            accountChangeError(error)
+            return
+        }
         persistComposer()
+        resetWorkspace()
+        current?.takeUnless { keepAccountData || state.preview }?.let { session ->
+            viewModelScope.launch { attachmentFiles.clear(session) }
+            accountCacheWrites.trySend(AccountCacheWrite(session, { clear(session) }))
+        }
+        val next = otherAccounts.firstOrNull()
+        mutable.value = WorkspaceState(error = message, appearance = state.appearance, restoringSession = next != null)
+        if (next != null) authenticate {
+            activateCachedAccount(next, otherAccounts, readCachedAccount(next))
+            if (message != null) notice("原账号登录已过期，已切换到${next.name}。")
+            synchronizeAccount(next)
+        }
+    }
+
+    private fun resetWorkspace(keepAuthentication: Boolean = false) {
+        TaskOutcomeReminders.cancel(getApplication())
         discardVoiceInput()
         generation++
         notificationInbox.value = WorkspaceNotificationInbox()
@@ -330,23 +424,24 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
         employeeSelectionExplicit = false
         restoreTaskEmployeeAfterConversation = false
         lastTaskEmployeeId = ""
-        listOf(authJob, screenJob, historyJob, refreshJob, projectsJob, sendJob, uploadJob, metadataJob, agentSettingsJob, draftSaveJob, pollingJob).forEach { it?.cancel() }
+        listOf(screenJob, historyJob, refreshJob, projectsJob, sendJob, uploadJob, metadataJob, agentSettingsJob, draftSaveJob, pollingJob).forEach { it?.cancel() }
+        if (!keepAuthentication) {
+            val previous = authJob
+            authJob = null
+            restoringSavedAccount = false
+            previous?.cancel()
+        }
         streamingPublishJob?.cancel()
         realtimeFallback = false
+        refreshingConversationsOnly = false
         actions.toList().forEach { it.cancel() }
-        authJob = null
+        channel.attention("")
         channel.disconnect()
-        mutable.value.session?.takeUnless { keepAccountData }?.let { session ->
-            viewModelScope.launch { attachmentFiles.clear(session) }
-            accountCacheWrites.trySend(AccountCacheWrite(session, { clear(session) }))
-        }
         composerDrafts.clear()
         moduleDrafts.clear()
         moduleQueries.clear()
-        vault.clear()
         TaskWidgetProvider.clear(getApplication())
         pages.clear(); timeline = MessageTimeline(); timelineTopic = ""; repository = live
-        mutable.value = WorkspaceState(error = message, appearance = mutable.value.appearance)
     }
 
     fun foreground(visible: Boolean) {
@@ -364,7 +459,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
             mutable.value.session?.takeUnless { mutable.value.preview }?.let(channel::connect)
             startPolling()
             if (mutable.value.page.startsWith("chat/")) loadMessages()
-            else if (mutable.value.page !in setOf("home", "settings")) loadResource()
+            else if (mutable.value.page !in setOf("home", "settings") && mutable.value.page !in localAccountPages) loadResource()
         } else {
             mutable.value.session?.takeUnless { mutable.value.preview }?.let { session ->
                 val inbox = notificationInbox.value
@@ -513,6 +608,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
         moduleQueries[moduleDraftKey(session, page)] = query
     }
     fun back() {
+        if (mutable.value.page == "add-account" && mutable.value.busy && authJob?.isActive == true) return
         persistComposer()
         val destination = if (pages.isEmpty()) "home" else pages.removeAt(pages.lastIndex)
         if (destination.startsWith("agent-settings/")) {
@@ -621,7 +717,8 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
         } else {
             channel.attention("")
             if ((cachedResource == null || cachedAccountPage != null && restoredResource == null) &&
-                page !in setOf("home", "settings", "files", "appearance", "wallpaper", "offline", "notifications", "surfaces", "feedback", "server", "redeem")) {
+                page !in setOf("home", "settings", "files", "appearance", "wallpaper", "offline", "notifications", "surfaces", "feedback", "server", "redeem") &&
+                page !in localAccountPages) {
                 loadResource()
             }
         }
@@ -907,6 +1004,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
             mutable.value.messageTarget > 0 -> loadSearchContext()
             mutable.value.page.startsWith("chat/") -> loadMessages()
             mutable.value.page in setOf("home", "settings") -> refresh()
+            mutable.value.page in localAccountPages -> Unit
             else -> loadResource()
         }
     }
@@ -1817,8 +1915,8 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
         val result = request(session, "/api/me/update", method = "POST",
             body = JSONObject().put("display_name", name.trim()).put("avatar_url", avatar))
         val updated = session.copy(name = name.trim(), avatarUrl = avatar).withProfile(result)
-        vault.save(updated)
-        mutable.update { it.copy(session = updated, notice = "资料已保存。") }
+        val accounts = vault.updateActive(updated)
+        mutable.update { it.copy(session = updated, savedAccounts = accounts.map(Session::accountSummary), notice = "资料已保存。") }
         onSuccess()
         if (mutable.value.page == "profile") loadResource()
     }
@@ -1826,7 +1924,13 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
     fun configureServer(address: String) {
         try {
             val server = ServerAddress.parse(address)
-            if (server.value == mutable.value.session?.server?.value) return
+            val state = mutable.value
+            if (server == state.session?.server) return
+            state.savedAccounts.firstOrNull { it.server == server }?.let { account ->
+                switchAccount(account)
+                return
+            }
+            require(state.savedAccounts.size < SavedAccountLimit) { "请先退出一个账号，再登录其他服务器。" }
             preferences.edit().putString("server", server.value).apply()
             logout()
         } catch (error: Exception) { report(error) }
@@ -2040,8 +2144,10 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
         page == "device-audit" -> request(session, "/api/devices/audit", mapOf("limit" to "30"))
         page == "profile" -> request(session, "/api/me").also { profile ->
             val updated = session.withProfile(profile)
-            if (updated != session) vault.save(updated)
-            mutable.update { it.copy(session = updated) }
+            if (updated != session) {
+                val accounts = vault.updateActive(updated)
+                mutable.update { it.copy(session = updated, savedAccounts = accounts.map(Session::accountSummary)) }
+            }
         }
         page == "usage" -> request(session, "/api/relay/usage")
         page == "commercial" -> request(session, "/api/relay/commercial").also { commercial ->
