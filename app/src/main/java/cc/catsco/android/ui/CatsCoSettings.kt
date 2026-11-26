@@ -10,6 +10,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
@@ -41,7 +42,7 @@ internal fun NativeSettings(
     open: (String) -> Unit,
 ) {
     LazyColumn(
-        modifier = Modifier.fillMaxSize(),
+        modifier = Modifier.fillMaxSize().testTag("settings-list"),
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 32.dp),
         verticalArrangement = Arrangement.spacedBy(24.dp),
     ) {
@@ -59,12 +60,11 @@ internal fun NativeSettings(
         }
 
         item(key = "account-services") {
-            SettingsGroup("账号与服务", buildList {
-                if (!state.preview) add(SettingsEntry(SwitchAccountTitle, R.drawable.e_people))
-                add(SettingsEntry("套餐与权益", R.drawable.e_sparkle))
-                add(SettingsEntry("模型用量", R.drawable.e_chart))
-                add(SettingsEntry("模型访问凭证", R.drawable.e_key))
-            }, open)
+            SettingsGroup("账号与服务", listOf(
+                SettingsEntry("套餐与权益", R.drawable.e_sparkle),
+                SettingsEntry("模型用量", R.drawable.e_chart),
+                SettingsEntry("模型访问凭证", R.drawable.e_key),
+            ), open)
         }
         item(key = "preferences") {
             SettingsGroup("应用偏好", buildList {
@@ -98,9 +98,25 @@ internal fun NativeSettings(
                 border = BorderStroke(.5.dp, MaterialTheme.colorScheme.outlineVariant),
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                Box(Modifier.fillMaxWidth().heightIn(min = CatsCoMobileSpec.settingsRowHeight)
-                    .catsCoActionClickable { open("logout") }.padding(16.dp), contentAlignment = Alignment.Center) {
-                    Text("退出登录", fontSize = CatsCoMobileSpec.settingsText, fontWeight = FontWeight.Medium)
+                Column {
+                    if (!state.preview) {
+                        Row(
+                            Modifier.fillMaxWidth().heightIn(min = CatsCoMobileSpec.settingsRowHeight)
+                                .catsCoActionClickable { open(SwitchAccountTitle) }
+                                .padding(horizontal = 16.dp, vertical = 14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(CatsCoMobileSpec.settingsLabelGap),
+                        ) {
+                            Icon(painterResource(R.drawable.e_people), null, Modifier.size(CatsCoMobileSpec.settingsIconSize))
+                            Text(SwitchAccountTitle, Modifier.weight(1f), fontSize = CatsCoMobileSpec.settingsText)
+                            Icon(painterResource(R.drawable.e_next), null, Modifier.size(CatsCoMobileSpec.settingsIconSize))
+                        }
+                        HorizontalDivider(Modifier.padding(horizontal = 16.dp), thickness = .5.dp)
+                    }
+                    Box(Modifier.fillMaxWidth().heightIn(min = CatsCoMobileSpec.settingsRowHeight)
+                        .catsCoActionClickable { open("logout") }.padding(16.dp), contentAlignment = Alignment.Center) {
+                        Text("退出登录", fontSize = CatsCoMobileSpec.settingsText, fontWeight = FontWeight.Medium)
+                    }
                 }
             }
         }
