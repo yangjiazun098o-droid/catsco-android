@@ -59,11 +59,12 @@ class FinishingInteractionTest {
     @get:Rule val compose = createEmptyComposeRule()
 
     @Test fun executionDetailsContainLongTracesAndKeepTheReplyInPlace() {
+        val failure = """{"error":"File not found","exit_code":1}"""
         val calls = (1..24).map { number ->
             MessageWorkStep(
                 id = "call-$number", kind = "tool", name = "read_file",
                 input = """{"file_path":"report-$number.txt"}""", summary = "report-$number.txt",
-                result = if (number == 1) "File not found" else "文件内容",
+                result = if (number == 1) failure else "文件内容",
                 error = number == 1,
             )
         }
@@ -88,11 +89,24 @@ class FinishingInteractionTest {
         val replyBubble = compose.onNodeWithTag("agent-response-bubble")
         assertTrue(details.fetchSemanticsNode().boundsInRoot.height < timeline.fetchSemanticsNode().boundsInRoot.height * .6f)
         replyBubble.assertIsDisplayed()
+        val action = compose.onAllNodesWithText("读取文件", useUnmergedTree = true).onFirst()
+        val summary = compose.onNodeWithText("report-1.txt", useUnmergedTree = true)
+        val actionBounds = action.fetchSemanticsNode().boundsInRoot
+        val summaryBounds = summary.fetchSemanticsNode().boundsInRoot
+        assertTrue(actionBounds.right <= summaryBounds.left)
+        assertEquals(actionBounds.center.y, summaryBounds.center.y, 1f)
         captureContextMenu("execution-details-list")
         compose.onNodeWithText("report-1.txt").performClick()
-        compose.onNodeWithText("调用  read_file").assertIsDisplayed()
-        compose.onNodeWithText("工具错误").assertIsDisplayed()
+        compose.onNodeWithText("调用").assertIsDisplayed()
+        compose.onNodeWithText("read_file").assertIsDisplayed()
+        compose.onNodeWithText("file_path").assertIsDisplayed()
+        compose.onNodeWithText("返回 · 失败").assertIsDisplayed()
+        compose.onNodeWithText("error").assertIsDisplayed()
         compose.onNodeWithText("File not found").assertIsDisplayed()
+        compose.onNodeWithText("原始内容").performClick()
+        compose.onNodeWithText(failure).assertIsDisplayed()
+        compose.onNodeWithText("字段视图").performClick()
+        compose.onNodeWithText("exit_code").assertIsDisplayed()
         details.performScrollToIndex(23)
         compose.onNodeWithText("report-24.txt").assertIsDisplayed()
         val nextMessage = compose.onNodeWithText("下一条消息")

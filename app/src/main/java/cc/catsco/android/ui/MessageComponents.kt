@@ -278,7 +278,7 @@ private fun MessageWorkingProcess(turn: MessageTurn, active: Boolean) {
                 if (hasDetails) {
                     Text("执行详情", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = summaryColor)
                     if (count.isNotBlank()) Text(count, fontSize = 12.sp, color = summaryColor)
-                    CatsCoDisclosureChevron(expanded, tint = summaryColor)
+                    CatsCoDisclosureChevron(expanded, size = 14.dp, tint = summaryColor)
                 }
                 if (failures > 0) Text("${failures} 项异常", fontSize = 12.sp, color = MaterialTheme.colorScheme.error)
             }
@@ -327,9 +327,13 @@ private fun MessageWorkingStep(step: MessageWorkStep) {
             }
         }
     }
-    val detail = if (step.kind == "tool") step.description.ifBlank { step.summary } else ""
     val hasInput = step.input.isNotBlank() && step.input != "{}" && step.input != "[]"
     val hasThinking = step.kind == "thinking" && step.summary.isNotBlank()
+    val detail = when {
+        step.kind == "tool" -> step.description.ifBlank { step.summary }
+        hasThinking && !expanded -> remember(step.summary) { step.summary.lineSequence().firstOrNull { it.isNotBlank() }.orEmpty().take(160) }
+        else -> ""
+    }
     val canExpand = hasInput || hasThinking || step.result != null || step.children.isNotEmpty()
     val shape = RoundedCornerShape(8.dp)
     val toggle = if (canExpand) Modifier.catsCoDisclosureClickable(expanded) { expanded = !expanded }
@@ -345,14 +349,19 @@ private fun MessageWorkingStep(step: MessageWorkStep) {
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            if (canExpand) CatsCoDisclosureChevron(expanded, tint = secondary)
-            else Spacer(Modifier.width(16.dp))
-            Icon(painterResource(icon), null, Modifier.size(16.dp), tint = secondary)
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
-                Text(title, fontSize = 13.sp, color = if (detail.isEmpty()) MaterialTheme.colorScheme.onSurface else secondary)
-                if (detail.isNotEmpty()) {
-                    Text(detail, fontSize = 13.sp, maxLines = if (expanded) Int.MAX_VALUE else 1, overflow = TextOverflow.Ellipsis)
-                }
+            if (canExpand) CatsCoDisclosureChevron(expanded, size = 14.dp, tint = secondary)
+            else Spacer(Modifier.width(14.dp))
+            Icon(painterResource(icon), null, Modifier.size(14.dp), tint = secondary)
+            Text(
+                title, if (detail.isEmpty()) Modifier.weight(1f) else Modifier.widthIn(max = 108.dp),
+                fontSize = 13.sp, color = if (detail.isEmpty()) MaterialTheme.colorScheme.onSurface else secondary,
+                maxLines = 1, overflow = TextOverflow.Ellipsis,
+            )
+            if (detail.isNotEmpty()) {
+                Text(
+                    detail, Modifier.weight(1f), fontSize = 13.sp, maxLines = if (expanded) 3 else 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
             if (step.error) Text("失败", fontSize = 12.sp, color = errorColor)
         }
@@ -361,18 +370,14 @@ private fun MessageWorkingStep(step: MessageWorkStep) {
                 Modifier.fillMaxWidth().padding(start = 32.dp, end = 8.dp, bottom = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                if (step.kind == "tool") {
-                    Text("调用  ${step.name}", fontSize = 12.sp, color = secondary)
-                }
                 if (hasThinking) MarkdownContent(step.summary)
-                if (hasInput) MessageCodeBlock(step.input, wrapLines = true)
-                if (step.error && step.failureReason.isNotBlank()) Text(step.failureReason, fontSize = 12.sp, color = errorColor)
-                step.result?.let { result ->
-                    Text(if (step.error) "工具错误" else "返回", fontSize = 12.sp, color = if (step.error) errorColor else secondary)
-                    MessageCodeBlock(result.ifEmpty { "（空结果）" }, wrapLines = true)
+                if (step.kind == "tool" || hasInput) {
+                    ExecutionToolCall(step.name.takeIf { step.kind == "tool" }, step.input.takeIf { hasInput })
+                }
+                if (step.result != null || step.kind == "tool") {
+                    ExecutionToolReturn(step.result, step.error, step.failureReason)
                 }
                 step.children.forEach { MessageWorkingStep(it) }
-                if (step.kind == "tool" && step.result == null) Text("尚未收到工具结果", fontSize = 12.sp, color = secondary)
             }
         }
     }
