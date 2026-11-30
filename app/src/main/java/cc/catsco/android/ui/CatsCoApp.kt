@@ -819,7 +819,8 @@ internal fun workspaceBackdropBlur(drawer: DrawerState, drawerWidth: Int, agentB
                                 ConversationScreen(state, model, Modifier.weight(1f),
                                     onOpenSidebar = { if (!state.busy && drawer.isClosed && drawer.targetValue == DrawerValue.Closed) scope.launch { drawer.open() } },
                                     topContentPadding = padding.calculateTopPadding(),
-                                    onMessagesBehindHeader = { messagesBehindHeader = it })
+                                    onMessagesBehindHeader = { messagesBehindHeader = it },
+                                    overWallpaper = showWallpaper)
                             }
                         } else WorkspaceModuleScreen(state, model, historyQuery)
                     }

@@ -29,8 +29,10 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.platform.LocalContext
@@ -72,6 +74,7 @@ fun MessageTurnContent(
     stopping: Boolean = false,
     showSentReceipt: Boolean = false,
     attachmentFailure: Pair<String, String>? = null,
+    overWallpaper: Boolean = false,
 ) {
     if (mine) {
         Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End) {
@@ -108,7 +111,7 @@ fun MessageTurnContent(
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         if (senderName.isNotBlank() || activity != null) AgentMessageHeader(senderName.ifBlank { "Agent" }, activity)
         turn.progress.forEach { MessageReplyBody(listOf(it)) }
-        if (turn.hasProcess) MessageWorkingProcess(turn, active)
+        if (turn.hasProcess) MessageWorkingProcess(turn, active, overWallpaper)
         turn.files.forEach { file -> MessageAttachment(file, filesEnabled, onPreview, onDownload, attachmentFailure) }
         if (turn.text.isNotEmpty() || loadingReply) {
             val reply: @Composable (Modifier) -> Unit = { modifier ->
@@ -232,7 +235,7 @@ internal fun MessageQuotePreview(quote: MessageQuote, onClear: (() -> Unit)? = n
 }
 
 @Composable
-private fun MessageWorkingProcess(turn: MessageTurn, active: Boolean) {
+private fun MessageWorkingProcess(turn: MessageTurn, active: Boolean, overWallpaper: Boolean) {
     var expanded by rememberSaveable(turn.key) { mutableStateOf(false) }
     val running = if (turn.executionState.isNotBlank()) turn.executionState == "running" else active || turn.streaming
     val label = when (turn.executionState) {
@@ -257,7 +260,10 @@ private fun MessageWorkingProcess(turn: MessageTurn, active: Boolean) {
         }
         summary to turn.steps.count { it.error }
     }
-    val summaryColor = MaterialTheme.colorScheme.onSurfaceVariant
+    val colors = MaterialTheme.colorScheme
+    val summaryColor = if (overWallpaper) lerp(colors.onSurface, colors.onSurfaceVariant, .55f)
+        else colors.onSurfaceVariant
+    val wallpaperSurface = colors.surface.copy(alpha = .9f)
     val showStatus = label.isNotBlank() && !(hasDetails && label == "已完成")
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         if (showStatus || hasDetails) {
@@ -266,8 +272,13 @@ private fun MessageWorkingProcess(turn: MessageTurn, active: Boolean) {
                 onClickLabel = if (expanded) "收起执行详情" else "展开执行详情",
             ) { expanded = !expanded }
             else Modifier
+            val summaryPadding = if (overWallpaper) {
+                Modifier.padding(vertical = 5.dp)
+                    .background(wallpaperSurface, RoundedCornerShape(50))
+                    .padding(horizontal = 10.dp, vertical = 5.dp)
+            } else Modifier.padding(horizontal = 4.dp, vertical = 8.dp)
             FlowRow(
-                Modifier.then(toggle).heightIn(min = 44.dp).padding(horizontal = 4.dp, vertical = 8.dp),
+                Modifier.testTag("execution-details-summary").then(toggle).heightIn(min = 44.dp).then(summaryPadding),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalArrangement = Arrangement.Center,
                 itemVerticalAlignment = Alignment.CenterVertically,
@@ -285,14 +296,22 @@ private fun MessageWorkingProcess(turn: MessageTurn, active: Boolean) {
         }
         CatsCoSectionReveal(expanded && hasDetails) {
             val maxHeight = minOf(360.dp, LocalConfiguration.current.screenHeightDp.dp * .5f)
-            Column(Modifier.fillMaxWidth()) {
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = .65f))
-                LazyColumn(
-                    Modifier.fillMaxWidth().heightIn(max = maxHeight).testTag("execution-details-list"),
-                    contentPadding = PaddingValues(vertical = 4.dp),
-                    verticalArrangement = Arrangement.spacedBy(2.dp),
-                ) {
-                    items(turn.steps, key = { it.id }) { MessageWorkingStep(it) }
+            val panel = if (overWallpaper) {
+                Modifier.clip(RoundedCornerShape(12.dp)).background(wallpaperSurface).padding(horizontal = 5.dp)
+            } else Modifier
+            Column(Modifier.fillMaxWidth().then(panel)) {
+                if (!overWallpaper) HorizontalDivider(color = colors.outlineVariant.copy(alpha = .65f))
+                val traceColors = remember(colors, summaryColor, overWallpaper) {
+                    if (overWallpaper) colors.copy(onSurfaceVariant = summaryColor) else colors
+                }
+                MaterialTheme(colorScheme = traceColors) {
+                    LazyColumn(
+                        Modifier.fillMaxWidth().heightIn(max = maxHeight).testTag("execution-details-list"),
+                        contentPadding = PaddingValues(vertical = 4.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        items(turn.steps, key = { it.id }) { MessageWorkingStep(it) }
+                    }
                 }
             }
         }

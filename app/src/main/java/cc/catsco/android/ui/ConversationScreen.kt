@@ -77,7 +77,7 @@ internal val LocalMarkdownForeground = staticCompositionLocalOf { Color.Unspecif
 @Composable
 fun ConversationScreen(state: WorkspaceState, model: WorkspaceViewModel, modifier: Modifier = Modifier,
     onOpenSidebar: (() -> Unit)? = null, topContentPadding: Dp = 0.dp,
-    onMessagesBehindHeader: ((Boolean) -> Unit)? = null) {
+    onMessagesBehindHeader: ((Boolean) -> Unit)? = null, overWallpaper: Boolean = false) {
     val topic = state.page.removePrefix("chat/")
     val userId = state.session?.userId.orEmpty()
     val agents = state.workspace.employees
@@ -176,6 +176,7 @@ fun ConversationScreen(state: WorkspaceState, model: WorkspaceViewModel, modifie
                         regenerateEnabled = !state.busy && !state.sending && !state.uploading && !state.preview,
                         stopping = stopping && turn.key == currentReplyKey,
                         showSentReceipt = turn.messageId == followups?.lastSentMessageId && turn.messageId > 0,
+                        overWallpaper = overWallpaper,
                     )
             }
         }

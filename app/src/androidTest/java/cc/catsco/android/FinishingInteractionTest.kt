@@ -119,6 +119,68 @@ class FinishingInteractionTest {
         replyBubble.assertIsDisplayed()
     }
 
+    @Test fun executionDetailsRemainReadableAcrossWallpaperInBothThemes() {
+        val useDarkTheme = mutableStateOf(false)
+        val useWallpaper = mutableStateOf(true)
+        val trace = reply.copy(
+            steps = listOf(MessageWorkStep("wallpaper-read", "tool", "read_file", summary = "report.txt",
+                result = "文件不存在", error = true)),
+            executionState = "failed",
+        )
+        show {
+            val dark = useDarkTheme.value
+            CatsCoTheme(dark = dark) {
+                Box(Modifier.fillMaxSize()) {
+                    Canvas(Modifier.matchParentSize()) {
+                        drawRect(if (dark) Color.White else Color.Black)
+                        drawRect(
+                            if (dark) Color.Black else Color.White,
+                            topLeft = Offset(size.width / 2, 0f),
+                            size = Size(size.width / 2, size.height),
+                        )
+                    }
+                    Box(Modifier.padding(16.dp)) {
+                        MessageTurnContent(trace, false, "", false, true, {}, {}, overWallpaper = useWallpaper.value)
+                    }
+                }
+            }
+        }
+        val summary = compose.onNodeWithTag("execution-details-summary")
+        val details = compose.onNodeWithTag("execution-details-list")
+        fun summaryColor(): Color {
+            val image = summary.captureToImage().toPixelMap()
+            return image[image.width / 4, image.height * 3 / 4]
+        }
+        fun oppositeSides(): Pair<Color, Color> {
+            val image = details.captureToImage().toPixelMap()
+            return image[image.width / 4, 2] to image[image.width * 3 / 4, 2]
+        }
+
+        assertTrue(summaryColor().red in .86f.. .95f)
+        summary.performClick()
+        compose.onNodeWithText("读取文件").assertIsDisplayed()
+        compose.onNodeWithText("失败").assertIsDisplayed()
+        val (lightOnBlack, lightOnWhite) = oppositeSides()
+        assertTrue(lightOnBlack.red in .86f.. .95f)
+        assertTrue(lightOnWhite.red > .98f)
+        summary.performClick()
+        compose.runOnIdle { useDarkTheme.value = true }
+
+        assertTrue(summaryColor().red in .15f.. .24f)
+        summary.performClick()
+        val (darkOnWhite, darkOnBlack) = oppositeSides()
+        assertTrue(darkOnWhite.red in .15f.. .24f)
+        assertTrue(darkOnBlack.red in .06f.. .12f)
+        compose.onNodeWithText("report.txt").performClick()
+        compose.onNodeWithText("返回 · 失败").assertIsDisplayed()
+        compose.onNodeWithText("文件不存在").assertIsDisplayed()
+
+        compose.runOnIdle { useWallpaper.value = false }
+        val (bareWhite, bareBlack) = oppositeSides()
+        assertTrue(bareWhite.red > .98f)
+        assertTrue(bareBlack.red < .02f)
+    }
+
     @Test fun twoAccountsSwitchWithoutReloginAndKeepSeparateDrafts() {
         val server = ServerAddress.parse("https://account-switch.example.test")
         val first = Session(server, "fixture-first", "11", "账号甲")
