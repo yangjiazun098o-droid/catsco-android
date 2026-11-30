@@ -344,11 +344,23 @@ private fun workingTrace(blocks: List<JSONObject>): Pair<List<MessageWorkStep>, 
                     return@forEachIndexed
                 }
                 if (id.isNotBlank()) pending[id] = steps.size
+                val inputFields = input as? JSONObject
+                val purpose = sequenceOf("description", "task", "task_description")
+                    .mapNotNull { inputFields?.opt(it) as? String }
+                    .firstOrNull { it.isNotBlank() }?.trim().orEmpty()
+                val target = when (input) {
+                    is String -> input
+                    is JSONObject -> sequenceOf("command", "file_path", "pattern", "query", "path", "url", "content")
+                        .mapNotNull { input.opt(it) as? String }
+                        .firstOrNull { it.isNotBlank() }
+                        ?: input.keys().asSequence().mapNotNull { input.opt(it) as? String }.firstOrNull { it.isNotBlank() }
+                    else -> null
+                }
                 steps.add(MessageWorkStep(
                     id = "step-$offset", kind = "tool", name = name,
                     input = displayValue(input),
-                    summary = if (input is String) input else jsonObject(input).first("command", "file_path", "pattern", "query", "path", "url", "content"),
-                    description = jsonObject(input).first("description").ifBlank { metadata.first("description") },
+                    summary = target.orEmpty().trim().let { if (it.length > 160) it.take(160) + "…" else it },
+                    description = purpose.ifBlank { metadata.first("description") },
                 ))
             }
             "tool_result" -> {

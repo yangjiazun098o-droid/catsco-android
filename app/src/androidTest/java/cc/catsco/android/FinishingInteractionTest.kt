@@ -5,6 +5,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -29,6 +30,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
 import androidx.test.runner.lifecycle.Stage
 import cc.catsco.android.data.MessageTurn
+import cc.catsco.android.data.MessageWorkStep
 import cc.catsco.android.data.MessagePresentationCache
 import cc.catsco.android.data.HttpWorkspaceRepository
 import cc.catsco.android.data.KeystoreSessionStore
@@ -55,6 +57,53 @@ import java.io.FileInputStream
 
 class FinishingInteractionTest {
     @get:Rule val compose = createEmptyComposeRule()
+
+    @Test fun executionDetailsContainLongTracesAndKeepTheReplyInPlace() {
+        val calls = (1..24).map { number ->
+            MessageWorkStep(
+                id = "call-$number", kind = "tool", name = "read_file",
+                input = """{"file_path":"report-$number.txt"}""", summary = "report-$number.txt",
+                result = if (number == 1) "File not found" else "文件内容",
+                error = number == 1,
+            )
+        }
+        val trace = reply.copy(
+            steps = calls + MessageWorkStep("reasoning", "thinking", "思考", summary = "正在核对"),
+            executionState = "completed",
+            text = listOf("最终回复仍在会话中"),
+        )
+        show {
+            LazyColumn(Modifier.fillMaxSize().testTag("execution-details-timeline")) {
+                item { MessageTurnContent(trace, false, "Agent", false, true, {}, {}) }
+                item { Text("下一条消息", Modifier.height(360.dp)) }
+            }
+        }
+        compose.onNodeWithText("24 项").assertIsDisplayed()
+        compose.onNodeWithText("1 项异常").assertIsDisplayed()
+        compose.onNodeWithText("已完成").assertDoesNotExist()
+        compose.onNodeWithTag("execution-details-list").assertDoesNotExist()
+        compose.onNodeWithText("执行详情").performClick()
+        val details = compose.onNodeWithTag("execution-details-list")
+        val timeline = compose.onNodeWithTag("execution-details-timeline")
+        val replyBubble = compose.onNodeWithTag("agent-response-bubble")
+        assertTrue(details.fetchSemanticsNode().boundsInRoot.height < timeline.fetchSemanticsNode().boundsInRoot.height * .6f)
+        replyBubble.assertIsDisplayed()
+        captureContextMenu("execution-details-list")
+        compose.onNodeWithText("report-1.txt").performClick()
+        compose.onNodeWithText("调用  read_file").assertIsDisplayed()
+        compose.onNodeWithText("工具错误").assertIsDisplayed()
+        compose.onNodeWithText("File not found").assertIsDisplayed()
+        details.performScrollToIndex(23)
+        compose.onNodeWithText("report-24.txt").assertIsDisplayed()
+        val nextMessage = compose.onNodeWithText("下一条消息")
+        val beforeSwipe = nextMessage.fetchSemanticsNode().boundsInRoot.top
+        details.performTouchInput { swipeUp(durationMillis = 600) }
+        assertTrue(nextMessage.fetchSemanticsNode().boundsInRoot.top < beforeSwipe)
+        timeline.performScrollToIndex(0)
+        compose.onNodeWithText("执行详情").performClick()
+        details.assertDoesNotExist()
+        replyBubble.assertIsDisplayed()
+    }
 
     @Test fun twoAccountsSwitchWithoutReloginAndKeepSeparateDrafts() {
         val server = ServerAddress.parse("https://account-switch.example.test")

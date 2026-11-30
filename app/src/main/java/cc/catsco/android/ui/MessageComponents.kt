@@ -18,6 +18,8 @@ import androidx.compose.foundation.gestures.awaitHorizontalTouchSlopOrCancellati
 import androidx.compose.foundation.gestures.horizontalDrag
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -27,9 +29,9 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
@@ -243,36 +245,55 @@ private fun MessageWorkingProcess(turn: MessageTurn, active: Boolean) {
         "stopping" -> "正在停止"
         "stop-requested" -> "等待停止确认"
         "completed", "replied" -> "已完成"
-        else -> if (running) "正在执行" else if (turn.hasOutput || turn.plan.isNotEmpty() && turn.plan.all { it.status == "completed" }) "已完成" else "执行记录"
+        else -> if (running) "正在执行" else ""
     }
-    val count = if (turn.plan.isNotEmpty()) "${turn.plan.count { it.status == "completed" }}/${turn.plan.size}" else "${turn.steps.size} 步"
-    val failures = turn.steps.count { it.error }
-    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Row(
-            Modifier.fillMaxWidth().heightIn(min = 40.dp)
-                .catsCoDisclosureClickable(
-                    expanded = expanded,
-                    enabled = turn.steps.isNotEmpty(),
-                    onClickLabel = if (expanded) "收起执行过程" else "展开执行过程",
-                ) { expanded = !expanded }
-                .semantics { stateDescription = if (expanded) "已展开" else "已收起" },
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(7.dp),
-        ) {
-            if (turn.steps.isNotEmpty()) CatsCoDisclosureChevron(expanded, tint = MaterialTheme.colorScheme.onSurfaceVariant)
-            Text(label, fontSize = 14.sp, fontWeight = FontWeight.Medium, color = if (label == "执行失败") MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
-            Text(count, fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            if (failures > 0) Text("${failures} 步异常", fontSize = 12.sp, color = MaterialTheme.colorScheme.error)
+    val hasDetails = turn.steps.isNotEmpty()
+    val (count, failures) = remember(turn.steps, turn.plan) {
+        val actionCount = turn.steps.count { it.kind != "thinking" }
+        val summary = when {
+            turn.plan.isNotEmpty() -> "${turn.plan.count { it.status == "completed" }}/${turn.plan.size}"
+            actionCount > 0 -> "$actionCount 项"
+            else -> ""
         }
-        CatsCoSectionReveal(expanded) {
-            val line = MaterialTheme.colorScheme.outlineVariant.copy(alpha = .65f)
-            Column(
-                Modifier.fillMaxWidth().padding(start = 7.dp).drawBehind {
-                    drawLine(line, Offset.Zero, Offset(0f, size.height), strokeWidth = 1.5.dp.toPx())
-                }.padding(start = 13.dp),
-                verticalArrangement = Arrangement.spacedBy(3.dp),
+        summary to turn.steps.count { it.error }
+    }
+    val summaryColor = MaterialTheme.colorScheme.onSurfaceVariant
+    val showStatus = label.isNotBlank() && !(hasDetails && label == "已完成")
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (showStatus || hasDetails) {
+            val toggle = if (hasDetails) Modifier.catsCoDisclosureClickable(
+                expanded = expanded,
+                onClickLabel = if (expanded) "收起执行详情" else "展开执行详情",
+            ) { expanded = !expanded }
+            else Modifier
+            FlowRow(
+                Modifier.then(toggle).heightIn(min = 44.dp).padding(horizontal = 4.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.Center,
+                itemVerticalAlignment = Alignment.CenterVertically,
             ) {
-                turn.steps.forEach { MessageWorkingStep(it) }
+                if (showStatus) {
+                    Text(label, fontSize = 13.sp, color = if (label == "执行失败") MaterialTheme.colorScheme.error else summaryColor)
+                }
+                if (hasDetails) {
+                    Text("执行详情", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = summaryColor)
+                    if (count.isNotBlank()) Text(count, fontSize = 12.sp, color = summaryColor)
+                    CatsCoDisclosureChevron(expanded, tint = summaryColor)
+                }
+                if (failures > 0) Text("${failures} 项异常", fontSize = 12.sp, color = MaterialTheme.colorScheme.error)
+            }
+        }
+        CatsCoSectionReveal(expanded && hasDetails) {
+            val maxHeight = minOf(360.dp, LocalConfiguration.current.screenHeightDp.dp * .5f)
+            Column(Modifier.fillMaxWidth()) {
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = .65f))
+                LazyColumn(
+                    Modifier.fillMaxWidth().heightIn(max = maxHeight).testTag("execution-details-list"),
+                    contentPadding = PaddingValues(vertical = 4.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    items(turn.steps, key = { it.id }) { MessageWorkingStep(it) }
+                }
             }
         }
         if (turn.plan.isNotEmpty()) MessagePlanCard(turn.plan)
@@ -282,60 +303,86 @@ private fun MessageWorkingProcess(turn: MessageTurn, active: Boolean) {
 @Composable
 private fun MessageWorkingStep(step: MessageWorkStep) {
     var expanded by rememberSaveable(step.id) { mutableStateOf(false) }
-    val accent = if (step.error) MaterialTheme.colorScheme.error else Mint
-    val title = step.description.ifBlank {
-        when (step.name) {
-            "execute_shell" -> "执行命令"
-            "read_file" -> "读取文件"
-            "write_file" -> "写入文件"
-            "edit_file" -> "修改文件"
-            "glob" -> "查找文件"
-            "grep" -> "搜索内容"
-            "web_search", "search_web" -> "搜索网页"
-            "web_fetch", "fetch_url" -> "读取网页"
-            "update_plan" -> "更新计划"
-            else -> step.name
+    val secondary = MaterialTheme.colorScheme.onSurfaceVariant
+    val errorColor = MaterialTheme.colorScheme.error
+    val (title, icon) = remember(step.kind, step.name) {
+        when (step.kind) {
+            "thinking" -> step.name to R.drawable.e_chat
+            "subagent" -> step.name to R.drawable.e_people
+            else -> when (step.name) {
+                "execute_shell" -> "运行命令" to R.drawable.message_terminal
+                "read_file" -> "读取文件" to R.drawable.message_document
+                "write_file" -> "写入文件" to R.drawable.e_edit
+                "edit_file" -> "编辑文件" to R.drawable.e_edit
+                "import_file" -> "导入文件" to R.drawable.message_document
+                "glob" -> "查找文件" to R.drawable.e_attachment_folder
+                "grep", "ripgrep" -> "搜索内容" to R.drawable.e_search
+                "web_search", "search_web" -> "搜索网页" to R.drawable.e_language
+                "web_fetch", "fetch_url" -> "读取网页" to R.drawable.e_language
+                "memory_search", "memory_remote_search" -> "搜索记忆" to R.drawable.e_knowledge
+                "spawn_subagent" -> "启动子任务" to R.drawable.e_people
+                "skill" -> "使用技能" to R.drawable.e_sparkle
+                "update_plan" -> "更新计划" to R.drawable.message_document
+                else -> step.name to R.drawable.message_terminal
+            }
         }
     }
-    Column(Modifier.fillMaxWidth()) {
+    val detail = if (step.kind == "tool") step.description.ifBlank { step.summary } else ""
+    val hasInput = step.input.isNotBlank() && step.input != "{}" && step.input != "[]"
+    val hasThinking = step.kind == "thinking" && step.summary.isNotBlank()
+    val canExpand = hasInput || hasThinking || step.result != null || step.children.isNotEmpty()
+    val shape = RoundedCornerShape(8.dp)
+    val toggle = if (canExpand) Modifier.catsCoDisclosureClickable(expanded) { expanded = !expanded }
+        else Modifier
+    Column(
+        Modifier.fillMaxWidth().background(
+            if (expanded) MaterialTheme.colorScheme.onSurface.copy(alpha = .04f) else Color.Transparent,
+            shape,
+        ),
+    ) {
         Row(
-            Modifier.fillMaxWidth().heightIn(min = 44.dp).catsCoDisclosureClickable(expanded) { expanded = !expanded }
-                .semantics { stateDescription = if (expanded) "已展开" else "已收起" },
+            Modifier.fillMaxWidth().then(toggle).heightIn(min = 44.dp).padding(horizontal = 5.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            CatsCoDisclosureChevron(expanded, tint = accent)
-            Icon(painterResource(if (step.kind == "subagent") R.drawable.e_people else if (step.kind == "thinking") R.drawable.e_chat else R.drawable.message_terminal), null, Modifier.size(16.dp), tint = accent.copy(alpha = .8f))
-            Text(title, Modifier.weight(1f), fontSize = 14.sp, fontWeight = FontWeight.Medium, color = accent, maxLines = 2, overflow = TextOverflow.Ellipsis)
-            if (step.error) Text("失败", fontSize = 12.sp, color = accent)
-        }
-        if (step.error && step.failureReason.isNotBlank()) {
-            Text(step.failureReason, Modifier.padding(start = 35.dp, bottom = 6.dp), fontSize = 12.sp, lineHeight = 18.sp,
-                color = MaterialTheme.colorScheme.error, maxLines = 2, overflow = TextOverflow.Ellipsis)
-        }
-        CatsCoSectionReveal(expanded) {
-            Column(Modifier.fillMaxWidth().padding(start = 20.dp, bottom = 10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (step.kind == "tool") Text(step.name, fontSize = 12.sp, fontFamily = CatsCoFontFamily, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                if (step.kind == "thinking" && step.summary.isNotBlank()) MarkdownContent(step.summary)
-                if (step.input.isNotBlank()) {
-                    Text("输入", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    MessageCodeBlock(step.input)
+            if (canExpand) CatsCoDisclosureChevron(expanded, tint = secondary)
+            else Spacer(Modifier.width(16.dp))
+            Icon(painterResource(icon), null, Modifier.size(16.dp), tint = secondary)
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                Text(title, fontSize = 13.sp, color = if (detail.isEmpty()) MaterialTheme.colorScheme.onSurface else secondary)
+                if (detail.isNotEmpty()) {
+                    Text(detail, fontSize = 13.sp, maxLines = if (expanded) Int.MAX_VALUE else 1, overflow = TextOverflow.Ellipsis)
                 }
+            }
+            if (step.error) Text("失败", fontSize = 12.sp, color = errorColor)
+        }
+        CatsCoSectionReveal(expanded && canExpand) {
+            Column(
+                Modifier.fillMaxWidth().padding(start = 32.dp, end = 8.dp, bottom = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (step.kind == "tool") {
+                    Text("调用  ${step.name}", fontSize = 12.sp, color = secondary)
+                }
+                if (hasThinking) MarkdownContent(step.summary)
+                if (hasInput) MessageCodeBlock(step.input, wrapLines = true)
+                if (step.error && step.failureReason.isNotBlank()) Text(step.failureReason, fontSize = 12.sp, color = errorColor)
                 step.result?.let { result ->
-                    Text(if (step.error) "工具错误" else "执行结果 · ${result.length} 字符", fontSize = 12.sp, color = if (step.error) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
-                    MessageCodeBlock(result.ifEmpty { "（空结果）" })
+                    Text(if (step.error) "工具错误" else "返回", fontSize = 12.sp, color = if (step.error) errorColor else secondary)
+                    MessageCodeBlock(result.ifEmpty { "（空结果）" }, wrapLines = true)
                 }
                 step.children.forEach { MessageWorkingStep(it) }
-                if (step.kind == "tool" && step.result == null) Text("尚未收到工具结果", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                if (step.kind == "tool" && step.result == null) Text("尚未收到工具结果", fontSize = 12.sp, color = secondary)
             }
         }
     }
 }
 
 @Composable
-internal fun MessageCodeBlock(text: String, fontSize: TextUnit = 12.sp) {
+internal fun MessageCodeBlock(text: String, fontSize: TextUnit = 12.sp, wrapLines: Boolean = false) {
     Surface(shape = CatsCoMobileSpec.codeShape, color = MaterialTheme.colorScheme.onSurface.copy(alpha = .045f)) {
-        Box(Modifier.fillMaxWidth().heightIn(max = 240.dp).verticalScroll(rememberScrollState()).horizontalScroll(rememberScrollState()).padding(10.dp)) {
+        val horizontal = if (wrapLines) Modifier else Modifier.horizontalScroll(rememberScrollState())
+        Box(Modifier.fillMaxWidth().heightIn(max = 240.dp).verticalScroll(rememberScrollState()).then(horizontal).padding(10.dp)) {
             SelectionContainer { Text(text, fontFamily = CatsCoFontFamily, fontSize = fontSize, lineHeight = (fontSize.value + 7).sp, color = MaterialTheme.colorScheme.onSurface) }
         }
     }
