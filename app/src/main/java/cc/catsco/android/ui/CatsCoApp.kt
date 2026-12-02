@@ -1269,34 +1269,41 @@ internal fun workspaceBackdropBlur(drawer: DrawerState, drawerWidth: Int, agentB
                 }
             }
             if (showAttachmentTray || (attachmentsExpanded && switchingFromKeyboard)) {
-                Row(
+                val trayShape = RoundedCornerShape(18.dp)
+                val colors = MaterialTheme.colorScheme
+                Surface(
                     Modifier.fillMaxWidth().onSizeChanged { attachmentTrayHeight = it.height }
-                        .padding(start = 8.dp, end = 8.dp, top = 10.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        .padding(top = 8.dp),
+                    shape = trayShape,
+                    color = colors.surfaceContainerHigh,
+                    contentColor = colors.onSurface,
+                    border = BorderStroke(.5.dp, colors.outlineVariant),
                 ) {
                     val actions = listOf(
                         "拍照" to R.drawable.e_attachment_camera,
                         "照片" to R.drawable.e_attachment_photo,
                         "文件" to R.drawable.e_attachment_folder,
                     )
-                    actions.forEach { (label, icon) ->
-                        Column(
-                            Modifier.weight(1f).heightIn(min = 112.dp)
-                                .clickable(enabled = attachmentsExpanded && showAttachmentTray && !awaitingKeyboard) {
-                                    attachmentsExpanded = false
-                                    onAttachmentSelected(label)
-                                }
-                                .padding(vertical = 8.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(7.dp),
-                        ) {
-                            Box(
-                                Modifier.size(64.dp).background(MaterialTheme.colorScheme.surfaceContainerHigh, RoundedCornerShape(16.dp)),
-                                contentAlignment = Alignment.Center,
+                    Row(Modifier.padding(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                        actions.forEachIndexed { index, (label, icon) ->
+                            if (index > 0) VerticalDivider(Modifier.height(16.dp), thickness = .5.dp, color = colors.outlineVariant)
+                            Row(
+                                Modifier.weight(1f).heightIn(min = CatsCoMobileSpec.minimumTouchTarget)
+                                    .catsCoActionClickable(
+                                        enabled = attachmentsExpanded && showAttachmentTray && !awaitingKeyboard,
+                                        shape = RoundedCornerShape(14.dp),
+                                    ) {
+                                        attachmentsExpanded = false
+                                        onAttachmentSelected(label)
+                                    }
+                                    .padding(horizontal = 4.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
                             ) {
-                                Icon(painterResource(icon), null, Modifier.size(30.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Icon(painterResource(icon), null, Modifier.size(22.dp)
+                                    .testTag("composer-attachment-icon-$label"), tint = colors.onSurfaceVariant)
+                                Text(label, fontSize = 14.sp, fontWeight = FontWeight.Medium)
                             }
-                            Text(label, fontSize = 16.sp, fontWeight = FontWeight.Medium, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
                         }
                     }
                 }
