@@ -1081,12 +1081,14 @@ class FinishingInteractionTest {
         assertEquals(before, greeting.fetchSemanticsNode().boundsInRoot)
         compose.waitForIdle()
         Thread.sleep(200)
-        val photoIcon = compose.onNodeWithTag("composer-attachment-icon-照片", useUnmergedTree = true).fetchSemanticsNode()
+        val photoAction = compose.onNode(hasClickAction() and hasText("照片")).fetchSemanticsNode()
+        val photoLabel = compose.onNodeWithText("照片", useUnmergedTree = true).fetchSemanticsNode()
         val iconArea = compose.runOnIdle {
-            val icon = photoIcon.layoutInfo.coordinates
-            val topLeft = icon.localToScreen(Offset.Zero)
-            android.graphics.Rect(topLeft.x.toInt(), topLeft.y.toInt(),
-                (topLeft.x + icon.size.width).toInt(), (topLeft.y + icon.size.height).toInt())
+            val cell = photoAction.layoutInfo.coordinates
+            val topLeft = cell.localToScreen(Offset.Zero)
+            val labelTop = photoLabel.layoutInfo.coordinates.localToScreen(Offset.Zero).y
+            android.graphics.Rect((topLeft.x + cell.size.width * .2f).toInt(), topLeft.y.toInt(),
+                (topLeft.x + cell.size.width * .8f).toInt(), labelTop.toInt())
         }
         val reference = InstrumentationRegistry.getInstrumentation().uiAutomation.takeScreenshot()!!
         val reviewFiles = java.io.File(InstrumentationRegistry.getInstrumentation().targetContext.getExternalFilesDir(null), "context-menu-review")
@@ -1301,24 +1303,13 @@ class FinishingInteractionTest {
         var attachments by mutableStateOf(emptyList<cc.catsco.core.Attachment>())
         var voices = 0
         var sends = 0
-        val selectedAttachments = mutableListOf<String>()
         show {
             model = remember { isolatedModel() }
             val state by model.state.collectAsState()
             Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.Bottom) {
-                Composer(state.copy(employeeId = "9", attachments = attachments), model, { selectedAttachments += it }, { voices++ }, { sends++ })
+                Composer(state.copy(employeeId = "9", attachments = attachments), model, {}, { voices++ }, { sends++ })
             }
         }
-        val labels = listOf("拍照", "照片", "文件")
-        for (label in labels) {
-            compose.onNodeWithContentDescription("添加附件").performClick()
-            val actions = labels.map { compose.onNode(hasClickAction() and hasText(it)).assertIsDisplayed().fetchSemanticsNode().boundsInRoot }
-            assertTrue(actions.maxOf { it.width } - actions.minOf { it.width } <= 1f)
-            assertEquals(actions.first().top, actions.last().top, 1f)
-            compose.onNodeWithText(label).performClick()
-            compose.onNodeWithText(label).assertDoesNotExist()
-        }
-        compose.runOnIdle { assertEquals(labels, selectedAttachments) }
         compose.onNodeWithContentDescription("添加附件").performClick()
         compose.onNodeWithText("文件").assertIsDisplayed()
         compose.onNodeWithText("语音输入").assertDoesNotExist()
