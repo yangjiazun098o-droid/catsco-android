@@ -30,7 +30,7 @@ import coil.ImageLoader
 internal data class SettingsEntry(val label: String, val icon: Int? = null, val value: String? = null,
     val action: String? = label, val options: List<Pair<String, String>> = emptyList())
 
-internal const val HiddenTasksSettingsLabel = "本机隐藏的任务"
+internal const val HiddenTasksSettingsLabel = "已隐藏的对话"
 internal const val SwitchAccountTitle = "切换账号"
 internal const val AddAccountTitle = "添加账号"
 

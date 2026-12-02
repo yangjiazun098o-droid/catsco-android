@@ -297,8 +297,12 @@ internal fun workspaceBackdropBlur(drawer: DrawerState, drawerWidth: Int, agentB
     var homeComposerFrameHeight by remember { mutableIntStateOf(0) }
     var homeTrayExpanded by remember { mutableStateOf(false) }
     val conversations = state.workspace.conversations
+    val hiddenConversations = remember(conversations, hiddenConversationIds) {
+        conversations.filter { it.historyHidden == true || it.id in hiddenConversationIds }
+    }
     val visibleConversations = remember(conversations, hiddenConversationIds, pinnedConversationIds) {
-        conversations.filterNot { it.id in hiddenConversationIds }.sortedByDescending { it.id in pinnedConversationIds }
+        conversations.filterNot { it.historyHidden == true || it.id in hiddenConversationIds }
+            .sortedByDescending { it.id in pinnedConversationIds }
     }
     val historyZone = java.time.ZoneId.systemDefault()
     val historyDay = java.time.LocalDate.now(historyZone)
@@ -791,7 +795,7 @@ internal fun workspaceBackdropBlur(drawer: DrawerState, drawerWidth: Int, agentB
                                 },
                             )
                         }
-                        "settings" -> NativeSettings(state, model.accountImages, hasHiddenTasks = hiddenConversationIds.isNotEmpty()) { entry ->
+                        "settings" -> NativeSettings(state, model.accountImages, hasHiddenTasks = hiddenConversations.isNotEmpty()) { entry ->
                             when (entry) {
                                 "logout" -> dialog = "logout"
                                 SwitchAccountTitle -> model.navigate("accounts")
@@ -971,39 +975,72 @@ internal fun workspaceBackdropBlur(drawer: DrawerState, drawerWidth: Int, agentB
         onDismissRequest = { showHiddenTasks = false },
         title = { Text(HiddenTasksSettingsLabel) },
         text = {
-            val hidden = conversations.filter { it.id in hiddenConversationIds }
             LazyColumn(Modifier.heightIn(max = 360.dp)) {
-                items(hidden, key = { it.id }) { task ->
+                items(hiddenConversations, key = { it.id }) { task ->
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(task.name, Modifier.weight(1f), maxLines = 2, overflow = TextOverflow.Ellipsis)
-                        TextButton(onClick = {
+                        Column(Modifier.weight(1f)) {
+                            Text(task.name, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            Text(if (task.historyHidden == true) "跨设备隐藏" else "仅本机",
+                                fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        val removeLocalHide = {
                             hiddenConversationIds = hiddenConversationIds - task.id
                             sidebarPrefs.edit().putStringSet(hiddenKey, hiddenConversationIds).apply()
-                            if (hiddenConversationIds.isEmpty()) showHiddenTasks = false
+                            Unit
+                        }
+                        if (task.historyHidden == false) TextButton(enabled = !state.busy, onClick = {
+                            model.setConversationHistoryHidden(setOf(task.id), true, removeLocalHide)
+                        }) { Text("同步隐藏") }
+                        TextButton(enabled = !state.busy, onClick = {
+                            val restored = {
+                                removeLocalHide()
+                                if (hiddenConversations.size == 1) showHiddenTasks = false
+                            }
+                            if (task.historyHidden == true) model.setConversationHistoryHidden(setOf(task.id), false, restored)
+                            else restored()
                         }) { Text("恢复") }
                     }
                 }
             }
         },
         confirmButton = { TextButton(onClick = { showHiddenTasks = false }) { Text("完成") } },
-        dismissButton = { TextButton(onClick = {
-            hiddenConversationIds = emptySet()
-            sidebarPrefs.edit().remove(hiddenKey).apply()
-            showHiddenTasks = false
+        dismissButton = { TextButton(enabled = !state.busy, onClick = {
+            val restored = {
+                hiddenConversationIds = emptySet()
+                sidebarPrefs.edit().remove(hiddenKey).apply()
+                showHiddenTasks = false
+            }
+            val ids = hiddenConversations.filter { it.historyHidden == true }.mapTo(mutableSetOf()) { it.id }
+            if (ids.isEmpty()) restored()
+            else model.setConversationHistoryHidden(ids, false, restored)
         }) { Text("全部恢复") } },
     )
     deleteTargets?.let { targets ->
+        val accountHide = targets.isNotEmpty() && targets.all { it.historyHidden != null }
+        val ids = targets.mapTo(mutableSetOf()) { it.id }
         CatsCoAlertDialog(
             onDismissRequest = { deleteTargets = null },
-            title = { Text(if (targets.size == 1) "在本机隐藏此任务？" else "在本机隐藏 ${targets.size} 个任务？") },
-            text = { Text("可以在「设置 → 应用偏好 → $HiddenTasksSettingsLabel」中恢复。") },
+            title = {
+                val scope = if (accountHide) "" else "在本机"
+                Text(if (targets.size == 1) "${scope}隐藏此对话？" else "${scope}隐藏 ${targets.size} 个对话？")
+            },
+            text = {
+                Text(if (accountHide) "同一账号的历史列表会同步更新。可在「设置 → 应用偏好 → $HiddenTasksSettingsLabel」恢复。"
+                     else "可以在「设置 → 应用偏好 → $HiddenTasksSettingsLabel」中恢复。")
+            },
             confirmButton = {
-                CatsCoSecondaryButton(onClick = {
-                    hiddenConversationIds = hiddenConversationIds + targets.map { it.id }
-                    sidebarPrefs.edit().putStringSet(hiddenKey, hiddenConversationIds).apply()
-                    if (state.page.removePrefix("chat/") in targets.map { it.id }) model.navigate("home")
-                    selectedConversationIds = emptySet()
-                    deleteTargets = null
+                CatsCoSecondaryButton(enabled = !state.busy, onClick = {
+                    val finishHide = {
+                        if (state.page.removePrefix("chat/") in ids) model.navigate("home")
+                        selectedConversationIds = emptySet()
+                        deleteTargets = null
+                    }
+                    if (accountHide) model.setConversationHistoryHidden(ids, true, finishHide)
+                    else {
+                        hiddenConversationIds = hiddenConversationIds + ids
+                        sidebarPrefs.edit().putStringSet(hiddenKey, hiddenConversationIds).apply()
+                        finishHide()
+                    }
                 }) { Text("隐藏") }
             },
             dismissButton = { CatsCoSecondaryButton(onClick = { deleteTargets = null }) { Text("取消") } },
@@ -1383,6 +1420,7 @@ private fun ComposerAttachmentLayout(
             onSelectMore = onSelectMore,
             onDelete = onDelete,
             onMoveToProject = onMoveToProject,
+            accountHide = conversation.historyHidden != null,
         )
     }
 }

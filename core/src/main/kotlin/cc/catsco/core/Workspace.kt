@@ -62,6 +62,7 @@ data class Conversation(
     val projectId: String = "",
     val runStatus: ConversationRunStatus? = null,
     val notificationsMuted: Boolean = false,
+    val historyHidden: Boolean? = null,
 )
 data class ConversationRunStatus(
     val topic: String,

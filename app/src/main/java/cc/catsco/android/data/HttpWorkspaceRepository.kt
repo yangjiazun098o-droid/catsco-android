@@ -217,5 +217,6 @@ fun conversation(json: JSONObject): Conversation {
         json.optLong("project_id").takeIf { it > 0 }?.toString().orEmpty(),
         taskStatus?.let { conversationRunStatus(it, id) },
         json.optBoolean("notifications_muted"),
+        json.opt("history_hidden") as? Boolean,
     )
 }

@@ -58,6 +58,62 @@ import java.io.FileInputStream
 class FinishingInteractionTest {
     @get:Rule val compose = createEmptyComposeRule()
 
+    @Test fun accountHiddenConversationCanBeHiddenAndRestoredThroughApp() {
+        val session = Session(ServerAddress.parse("https://visibility.example.test"), "fixture", "7", "Test")
+        val title = "用于验证同步的对话"
+        val hidden = java.util.concurrent.atomic.AtomicBoolean(false)
+        val saves = java.util.concurrent.atomic.AtomicInteger()
+        val vault = KeystoreSessionStore(testApplication)
+        val client = okhttp3.OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            val body = when (request.url.encodedPath) {
+                "/api/me" -> """{"uid":7,"display_name":"Test"}"""
+                "/api/conversations" -> """{"conversations":[{"id":"grp_9","name":"$title","history_hidden":${hidden.get()}}]}"""
+                "/api/conversations/visibility" -> {
+                    assertEquals("PUT", request.method)
+                    val buffer = okio.Buffer().apply { request.body?.writeTo(this) }
+                    val payload = JSONObject(buffer.readUtf8())
+                    assertEquals("grp_9", payload.getJSONArray("topic_ids").getString(0))
+                    hidden.set(payload.getBoolean("hidden"))
+                    saves.incrementAndGet()
+                    """{"history_hidden":${hidden.get()}}"""
+                }
+                else -> "{}"
+            }
+            okhttp3.Response.Builder().request(request).protocol(okhttp3.Protocol.HTTP_1_1).code(200)
+                .message("fixture").body(body.toResponseBody()).build()
+        }.build()
+        lateinit var model: WorkspaceViewModel
+        try {
+            vault.write(session)
+            show {
+                model = remember { WorkspaceViewModel(testApplication, HttpWorkspaceRepository(client)).apply { foreground(false) } }
+                val state by model.state.collectAsState()
+                CatsCoApp(state, model)
+            }
+            compose.waitUntil(10_000) { model.state.value.workspace.conversations.any { it.historyHidden == false } }
+            compose.onNodeWithContentDescription("打开侧栏").performClick()
+            val history = compose.onNodeWithTag("sidebar-history")
+            history.performScrollToNode(hasText(title))
+            compose.onNodeWithText(title).performTouchInput { longClick() }
+            compose.onNodeWithText("隐藏对话").performClick()
+            compose.onNodeWithText("隐藏此对话？").assertIsDisplayed()
+            compose.onNodeWithText("隐藏").performClick()
+            compose.waitUntil(8_000) { hidden.get() && !model.state.value.busy }
+            compose.onNodeWithText(title).assertDoesNotExist()
+            compose.onNodeWithContentDescription("打开设置").performClick()
+            compose.onNodeWithTag("settings-list").performScrollToNode(hasText(HiddenTasksSettingsLabel))
+            compose.onNodeWithText(HiddenTasksSettingsLabel).performClick()
+            compose.onNodeWithText("跨设备隐藏").assertIsDisplayed()
+            compose.onNodeWithText("恢复").performClick()
+            compose.waitUntil(8_000) { saves.get() == 2 && !hidden.get() && !model.state.value.busy }
+            compose.onNodeWithText("跨设备隐藏").assertDoesNotExist()
+        } finally {
+            runCatching { model }.getOrNull()?.viewModelScope?.cancel()
+            vault.clear()
+        }
+    }
+
     @Test fun executionDetailsContainLongTracesAndKeepTheReplyInPlace() {
         val failure = """{"error":"File not found","exit_code":1}"""
         val calls = (1..24).map { number ->

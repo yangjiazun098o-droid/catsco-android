@@ -624,13 +624,14 @@ fun CatsCoConversationActionMenu(
     onSelectMore: () -> Unit,
     onDelete: () -> Unit,
     onMoveToProject: (() -> Unit)? = null,
+    accountHide: Boolean = false,
 ) {
     CatsCoMenuPopup(expanded, onDismiss) {
         CatsCoMenuActionItem("重命名", R.drawable.e_edit) { onDismiss(); onRename() }
         CatsCoMenuActionItem(if (pinned) "取消置顶" else "置顶", R.drawable.e_pin) { onDismiss(); onTogglePin() }
         if (onMoveToProject != null) CatsCoMenuActionItem("移到项目", R.drawable.ic_project_outline) { onDismiss(); onMoveToProject() }
         CatsCoMenuActionItem("多选", R.drawable.e_select) { onDismiss(); onSelectMore() }
-        CatsCoMenuActionItem("从本机隐藏", R.drawable.message_eye_off) {
+        CatsCoMenuActionItem(if (accountHide) "隐藏对话" else "从本机隐藏", R.drawable.message_eye_off) {
             onDismiss()
             onDelete()
         }

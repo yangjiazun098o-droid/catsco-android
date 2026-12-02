@@ -77,7 +77,8 @@ class AccountStorage(context: Context) {
                     if (it.has("cloud") && !it.isNull("cloud")) it.optBoolean("cloud") else null,
                     it.optLong("createdAt"), it.optLong("addedAt"), it.optString("avatarUrl"), it.optString("username"))
             }.prioritizedForTasks(),
-            value.objects("conversations").map { Conversation(it.optString("id"), it.optString("name"), it.optString("preview"), false, it.optString("date"), it.optString("agentId"), it.optBoolean("task"), it.optString("projectId"), notificationsMuted = it.optBoolean("notifications_muted")) },
+            value.objects("conversations").map { Conversation(it.optString("id"), it.optString("name"), it.optString("preview"), false, it.optString("date"), it.optString("agentId"), it.optBoolean("task"), it.optString("projectId"), notificationsMuted = it.optBoolean("notifications_muted"),
+                historyHidden = it.opt("history_hidden") as? Boolean) },
         )
     }
 
@@ -91,6 +92,7 @@ class AccountStorage(context: Context) {
             JSONObject().put("id", it.id).put("name", it.name).put("preview", it.preview).put("date", it.date)
                 .put("agentId", it.agentId).put("task", it.task).put("projectId", it.projectId)
                 .put("notifications_muted", it.notificationsMuted)
+                .put("history_hidden", it.historyHidden)
         })).toString())
 
     fun clear(session: Session) {

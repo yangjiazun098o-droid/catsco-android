@@ -1021,6 +1021,23 @@ class WorkspaceViewModel internal constructor(application: Application, private 
         mutable.update { state -> state.copy(workspace = state.workspace.copy(conversations = state.workspace.conversations.map { chat -> if (chat.id == id) chat.copy(name = name) else chat })) }
     }
 
+    fun setConversationHistoryHidden(ids: Set<String>, hidden: Boolean, onSaved: () -> Unit) = action { session ->
+        val reply = request(session, "/api/conversations/visibility", method = "PUT", body = JSONObject()
+            .put("topic_ids", JSONArray(ids.toList())).put("hidden", hidden))
+        check(reply.opt("history_hidden") == hidden) { "隐藏状态未保存，请重试。" }
+        refreshJob?.join()
+        mutable.update { state ->
+            val conversations = state.workspace.conversations.map { chat ->
+                if (chat.id in ids) chat.copy(historyHidden = hidden) else chat
+            }
+            state.copy(workspace = state.workspace.copy(conversations = conversations))
+        }
+        val workspace = mutable.value.workspace
+        withContext(Dispatchers.IO) { storage.saveWorkspace(session, workspace) }
+        onSaved()
+        refreshConversations()
+    }
+
     private fun rememberHistory(topic: String, snapshot: RecentHistory) {
         if (snapshot.messages.sumOf { it.raw.length.toLong() } > RecentHistoryCharLimit) {
             recentHistory.remove(topic)
@@ -1170,7 +1187,7 @@ class WorkspaceViewModel internal constructor(application: Application, private 
         val previousRun = runStatus?.let { status -> state.workspace.conversations.find { it.id == status.topic }?.runStatus }
         val runChanged = runStatus != null && (previousRun?.runId != runStatus.runId || previousRun.state != runStatus.state)
         val rosterChanged = event.optJSONObject("pres")?.first("topic", "src")?.startsWith("grp_") == true ||
-            event.has("session_fork") || runChanged ||
+            event.has("session_fork") || event.optBoolean("conversation_visibility_changed") || runChanged ||
             (data != null && data.optLong("seq", data.optLong("id")) > 0)
         if (rosterChanged && metadataJob?.isActive != true) {
             metadataJob = viewModelScope.launch {
