@@ -35,6 +35,7 @@ import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.input.pointer.PointerEventPass
@@ -1290,8 +1291,15 @@ internal fun workspaceBackdropBlur(drawer: DrawerState, drawerWidth: Int, agentB
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.spacedBy(7.dp),
                         ) {
+                            val iconShape = RoundedCornerShape(16.dp)
                             Box(
-                                Modifier.size(64.dp).background(MaterialTheme.colorScheme.surfaceContainerHigh, RoundedCornerShape(16.dp)),
+                                Modifier.size(64.dp).shadow(
+                                    elevation = 3.dp,
+                                    shape = iconShape,
+                                    clip = false,
+                                    ambientColor = Color.Black.copy(alpha = .22f),
+                                    spotColor = Color.Black.copy(alpha = .30f),
+                                ).background(MaterialTheme.colorScheme.surfaceContainerHigh, iconShape),
                                 contentAlignment = Alignment.Center,
                             ) {
                                 Icon(painterResource(icon), null, Modifier.size(30.dp), tint = MaterialTheme.colorScheme.onSurface.copy(alpha = .84f))
