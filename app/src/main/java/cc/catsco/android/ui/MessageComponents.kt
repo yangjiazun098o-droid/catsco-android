@@ -115,7 +115,7 @@ fun MessageTurnContent(
         turn.files.forEach { file -> MessageAttachment(file, filesEnabled, onPreview, onDownload, attachmentFailure) }
         if (turn.text.isNotEmpty() || loadingReply) {
             val reply: @Composable (Modifier) -> Unit = { modifier ->
-                AgentReplyBubble(loadingReply, modifier) {
+                AgentReplyBubble(loadingReply, modifier, streaming = turn.streaming && turn.text.isNotEmpty()) {
                     if (turn.text.isNotEmpty()) {
                         val attachedUrls = remember(turn.files) { turn.files.mapTo(mutableSetOf()) { it.url } }
                         MessageReplyContent(turn.text, attachedUrls)

@@ -3,32 +3,46 @@ package cc.catsco.android.ui
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.constrainWidth
 import androidx.compose.ui.unit.constrainHeight
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 private val bubbleOpeningEasing = CubicBezierEasing(.2f, .8f, .2f, 1f)
 
-/** Measure the reply at its reading width while its single surface opens from the loader. */
 @Composable
-internal fun AgentReplyBubble(loading: Boolean, modifier: Modifier = Modifier, content: @Composable () -> Unit = {}) {
+internal fun AgentReplyBubble(
+    loading: Boolean,
+    modifier: Modifier = Modifier,
+    streaming: Boolean = false,
+    content: @Composable () -> Unit = {},
+) {
     val phase = remember { Animatable(if (loading) 0f else 1f) }
-    LaunchedEffect(loading) {
-        if (loading) phase.snapTo(0f)
-        else phase.animateTo(1f, tween(155, easing = LinearEasing))
+    LaunchedEffect(loading, streaming) {
+        when {
+            loading -> phase.snapTo(0f)
+            streaming -> phase.snapTo(1f)
+            else -> phase.animateTo(1f, tween(155, easing = LinearEasing))
+        }
     }
     val showDots by remember(phase) { derivedStateOf { phase.value < .62f } }
     Surface(
@@ -39,9 +53,14 @@ internal fun AgentReplyBubble(loading: Boolean, modifier: Modifier = Modifier, c
     ) {
         Layout(content = {
             Box(Modifier.fillMaxWidth().graphicsLayer {
-                alpha = ((phase.value - .30f) / .62f).coerceIn(0f, 1f)
-            }) { content() }
-            if (showDots) {
+                alpha = if (streaming) 1f else ((phase.value - .30f) / .62f).coerceIn(0f, 1f)
+            }) {
+                content()
+                if (streaming) {
+                    ReplyStreamDots(Modifier.align(Alignment.BottomEnd).padding(end = 15.dp, bottom = 5.dp))
+                }
+            }
+            if (!streaming && showDots) {
                 Box(Modifier.size(68.dp, 42.dp).graphicsLayer {
                     alpha = (1f - ((phase.value - .22f) / .40f)).coerceIn(0f, 1f)
                 }, contentAlignment = Alignment.Center) { AgentExchangeDots() }
@@ -51,13 +70,37 @@ internal fun AgentReplyBubble(loading: Boolean, modifier: Modifier = Modifier, c
             val dots = measurables.getOrNull(1)?.measure(constraints.copy(minWidth = 0, minHeight = 0))
             val smallWidth = 68.dp.roundToPx().coerceAtMost(constraints.maxWidth)
             val smallHeight = 42.dp.roundToPx()
-            val opening = bubbleOpeningEasing.transform(phase.value)
+            val opening = if (streaming) 1f else bubbleOpeningEasing.transform(phase.value)
             val width = constraints.constrainWidth((smallWidth + (body.width - smallWidth) * opening).roundToInt())
             val height = constraints.constrainHeight((smallHeight + (body.height - smallHeight) * opening).roundToInt())
             layout(width, height) {
                 body.placeRelative(0, 0)
                 dots?.placeRelative(0, 0)
             }
+        }
+    }
+}
+
+@Composable
+private fun ReplyStreamDots(modifier: Modifier) {
+    val transition = rememberInfiniteTransition(label = "replyStream")
+    val progress = transition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(1100, easing = LinearEasing)),
+        label = "replyStreamPhase",
+    )
+    val tint = conversationBubbleTextColor(mine = false)
+    Canvas(modifier.size(18.dp, 4.dp).testTag("agent-stream-indicator")) {
+        repeat(3) { index ->
+            val distance = abs(progress.value - index / 3f)
+            val pulse = (1f - minOf(distance, 1f - distance) * 3f).coerceAtLeast(0f)
+            drawCircle(
+                tint,
+                radius = 1.5.dp.toPx(),
+                center = Offset(size.width * (index + .5f) / 3f, size.height / 2f),
+                alpha = .34f + .38f * pulse,
+            )
         }
     }
 }

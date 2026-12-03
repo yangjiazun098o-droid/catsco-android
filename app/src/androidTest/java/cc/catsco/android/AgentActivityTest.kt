@@ -123,15 +123,14 @@ class AgentActivityTest {
         assertEquals(listOf("处理补充内容"), turns[3].text)
     }
 
-    @Test fun bubbleOpensOnceFromItsTopLeftAndStreamingThenGrowsNaturally() {
+    @Test fun aReplyReceivedInFullOpensFromTheWaitingBubble() {
         var loading by mutableStateOf(true)
-        var bodyHeight by mutableStateOf(100)
         show {
             CatsCoTheme {
                 Column(Modifier.statusBarsPadding().padding(16.dp).width(340.dp)) {
                     AgentMessageHeader("自迭代", "正在生成")
                     AgentReplyBubble(loading) {
-                        if (!loading) Text("第一段正文", Modifier.fillMaxWidth().height(bodyHeight.dp))
+                        if (!loading) Text("完整回复", Modifier.fillMaxWidth().height(100.dp))
                     }
                 }
             }
@@ -147,30 +146,38 @@ class AgentActivityTest {
         assertTrue(middle.width < with(compose.density) { 340.dp.toPx() })
         compose.mainClock.advanceTimeBy(240)
         compose.onNodeWithTag("agent-response-bubble").assertWidthIsEqualTo(340.dp).assertHeightIsEqualTo(100.dp)
-        compose.runOnIdle { bodyHeight = 180 }
-        compose.mainClock.advanceTimeByFrame()
-        compose.onNodeWithTag("agent-response-bubble").assertHeightIsEqualTo(180.dp)
+        compose.onNodeWithTag("agent-stream-indicator").assertDoesNotExist()
         compose.mainClock.autoAdvance = true
     }
 
-    @Test fun timelineRetainsOpeningAnimationWhenTheFirstReplyArrives() {
+    @Test fun liveReplyUsesFullWidthImmediatelyAndKeepsItWhenFinalized() {
         val user = turn.copy(key = "question", senderId = "1", assistant = false, text = listOf("问题"))
+        val stream = turn.copy(key = "first-stream", streaming = true, text = listOf("第一段真实回复"))
         var raw by mutableStateOf(listOf(user))
+        var running by mutableStateOf(true)
         show {
             CatsCoTheme {
-                ConversationTimeline("morph", conversationDisplayTurns(raw, true, "9", "Agent"), "1", false, false, {},
+                ConversationTimeline("morph", conversationDisplayTurns(raw, running, "9", "Agent"), "1", false, false, {},
                     Modifier.statusBarsPadding().width(340.dp).height(480.dp)) { entry ->
-                    MessageTurnContent(entry, !entry.assistant, "Agent", entry.assistant, false, {}, {}, {}, {})
+                    MessageTurnContent(entry, !entry.assistant, "Agent", running && entry.assistant, false, {}, {}, {}, {})
                 }
             }
         }
         compose.onNodeWithTag("agent-loading-bubble").assertWidthIsEqualTo(68.dp)
         compose.mainClock.autoAdvance = false
-        compose.runOnIdle { raw = raw + turn.copy(key = "first-stream", streaming = true, text = listOf("第一段真实回复")) }
-        compose.mainClock.advanceTimeBy(80)
-        val width = compose.onNodeWithTag("agent-response-bubble").fetchSemanticsNode().boundsInRoot.width
-        assertTrue(width > with(compose.density) { 68.dp.toPx() })
-        assertTrue(width < with(compose.density) { (340 - 32).dp.toPx() })
+        compose.runOnIdle { raw = raw + stream }
+        compose.mainClock.advanceTimeByFrame()
+        val bubble = compose.onNodeWithTag("agent-response-bubble")
+        bubble.assertWidthIsEqualTo(308.dp)
+        compose.onNodeWithTag("agent-stream-indicator").assertIsDisplayed()
+        compose.onNodeWithTag("agent-loading-bubble").assertDoesNotExist()
+        compose.runOnIdle {
+            raw = listOf(user, stream.copy(streaming = false, messageId = 2))
+            running = false
+        }
+        compose.mainClock.advanceTimeByFrame()
+        bubble.assertWidthIsEqualTo(308.dp)
+        compose.onNodeWithTag("agent-stream-indicator").assertDoesNotExist()
         compose.mainClock.autoAdvance = true
     }
 

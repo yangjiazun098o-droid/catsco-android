@@ -200,12 +200,14 @@ class SendResponsivenessTest {
                 send(" ")
                 send("第一段")
                 waitForText("第一段")
+                compose.onNodeWithTag("agent-stream-indicator").assertIsDisplayed()
                 assertTrue(model.state.value.messages.any { it.streaming && it.streamId == "live-reply" })
                 send("，第二段")
                 waitForText("第一段，第二段")
                 assertTrue(model.state.value.messages.any { it.streaming && it.streamId == "live-reply" })
                 send("**第一段，第二段。**", sequence = 3)
                 waitForText("第一段，第二段。")
+                compose.onNodeWithTag("agent-stream-indicator").assertDoesNotExist()
                 assertFalse(model.state.value.messages.any { it.streaming })
             } finally {
                 compose.runOnIdle { model.foreground(false) }
