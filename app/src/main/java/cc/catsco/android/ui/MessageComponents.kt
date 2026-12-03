@@ -177,7 +177,7 @@ private fun MessageReplyContent(
         var credit = 0.0
         while (revealed < length) {
             val frame = withFrameNanos { it }
-            if (frame - lastFrame < 32_000_000) continue
+            if (frame - lastFrame < 16_000_000) continue
             val elapsed = (frame - lastFrame).coerceAtMost(64_000_000) / 1_000_000_000.0
             lastFrame = frame
             // Match the desktop pace for short replies, with a bounded catch-up for long ones.

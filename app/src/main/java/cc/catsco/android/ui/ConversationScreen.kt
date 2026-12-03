@@ -532,19 +532,13 @@ private fun MarkdownText(renderer: Markwon, node: Node, modifier: Modifier, visi
         readableMessageSpans(rendered.trim(), context)
     }
     val color = markdownForeground().toArgb()
-    val shown = if (visibleCharacters >= styled.length) styled else {
+    val revealEnd = if (visibleCharacters >= styled.length) null else {
         val graphemes = remember(styled) {
             android.icu.text.BreakIterator.getCharacterInstance(java.util.Locale.ROOT).apply { setText(styled.toString()) }
         }
-        remember(styled, visibleCharacters, color) {
-            val end = if (graphemes.isBoundary(visibleCharacters)) visibleCharacters else graphemes.preceding(visibleCharacters)
-            val start = if (end > 0) graphemes.preceding(end).coerceAtLeast(0) else 0
-            android.text.SpannableStringBuilder(styled, 0, end.coerceAtLeast(0)).apply {
-                if (end > start) {
-                    val softened = (color and 0x00ffffff) or (((color ushr 24) * 2 / 3) shl 24)
-                    setSpan(android.text.style.ForegroundColorSpan(softened), start, end, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                }
-            }
+        remember(styled, visibleCharacters) {
+            if (graphemes.isBoundary(visibleCharacters)) visibleCharacters
+            else graphemes.preceding(visibleCharacters).coerceAtLeast(0)
         }
     }
     val linkColor = MaterialTheme.colorScheme.primary.toArgb()
@@ -566,12 +560,13 @@ private fun MarkdownText(renderer: Markwon, node: Node, modifier: Modifier, visi
             view.setLinkTextColor(linkColor)
             androidx.core.widget.TextViewCompat.setLineHeight(view, lineHeight)
             view.typeface = if (node is TableCell && node.isHeader) CatsCoFonts.bold(view.context) else CatsCoFonts.regular(view.context)
-            if (view.tag !== shown) {
-                val content = android.text.SpannableStringBuilder(shown)
-                if (shown === styled) android.text.util.Linkify.addLinks(content, android.text.util.Linkify.WEB_URLS)
+            if (view.tag !== styled) {
+                val content = android.text.SpannableStringBuilder(styled)
+                android.text.util.Linkify.addLinks(content, android.text.util.Linkify.WEB_URLS)
                 view.text = content
-                view.tag = shown
+                view.tag = styled
             }
+            view.revealPrefix(revealEnd)
         },
     )
 }
@@ -579,11 +574,65 @@ private fun MarkdownText(renderer: Markwon, node: Node, modifier: Modifier, visi
 /** Allow the surrounding timeline/table to scroll while retaining native selection and links. */
 internal class MessageTextView(context: android.content.Context) : android.widget.TextView(context) {
     var onOpenSidebar: (() -> Unit)? = null
+    private var revealEnd: Int? = null
+    private val revealClip = android.graphics.Path()
+    internal val visibleReplyText: CharSequence
+        get() = revealEnd?.let { text.subSequence(0, it.coerceIn(0, text.length)) } ?: text
+    private var fullMeasuredHeight = 0
     private var touchX = 0f
     private var touchY = 0f
     private var dragged = false
     private var verticalDrag = false
     private val touchSlop = android.view.ViewConfiguration.get(context).scaledTouchSlop
+
+    fun revealPrefix(end: Int?) {
+        if (revealEnd == end) return
+        val wasRevealing = revealEnd != null
+        revealEnd = end
+        if (wasRevealing != (end != null)) {
+            setTextIsSelectable(end == null)
+            movementMethod = if (end == null) android.text.method.LinkMovementMethod.getInstance() else null
+        }
+        if (revealHeight() != measuredHeight) requestLayout()
+        invalidate()
+    }
+
+    private fun revealHeight(): Int {
+        val end = revealEnd ?: return fullMeasuredHeight
+        val textLayout = layout ?: return fullMeasuredHeight
+        val offset = (end - 1).coerceIn(0, textLayout.text.length)
+        val line = textLayout.getLineForOffset(offset)
+        return (textLayout.getLineBottom(line) + compoundPaddingTop + compoundPaddingBottom).coerceAtMost(fullMeasuredHeight)
+    }
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+        fullMeasuredHeight = measuredHeight
+        if (revealEnd != null) setMeasuredDimension(measuredWidth, resolveSize(revealHeight(), heightMeasureSpec))
+    }
+
+    override fun onDraw(canvas: android.graphics.Canvas) {
+        val end = revealEnd
+        if (end == null) {
+            super.onDraw(canvas)
+            return
+        }
+        val textLayout = layout ?: return
+        if (end <= 0) return
+        // Keep the final line breaks and only change what is drawn as the reply arrives.
+        revealClip.rewind()
+        textLayout.getSelectionPath(0, end.coerceAtMost(textLayout.text.length), revealClip)
+        revealClip.offset(compoundPaddingLeft.toFloat(), extendedPaddingTop.toFloat())
+        val saved = canvas.save()
+        canvas.clipPath(revealClip)
+        super.onDraw(canvas)
+        canvas.restoreToCount(saved)
+    }
+
+    override fun onInitializeAccessibilityNodeInfo(info: android.view.accessibility.AccessibilityNodeInfo) {
+        super.onInitializeAccessibilityNodeInfo(info)
+        if (revealEnd != null) info.text = visibleReplyText
+    }
 
     // TextView's onTouchEvent implements native click, link and selection accessibility.
     @android.annotation.SuppressLint("ClickableViewAccessibility")

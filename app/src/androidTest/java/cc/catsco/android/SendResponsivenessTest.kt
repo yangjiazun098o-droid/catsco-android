@@ -33,6 +33,7 @@ import cc.catsco.android.ui.CatsCoTheme
 import cc.catsco.android.ui.Composer
 import cc.catsco.android.ui.ComposerSendButton
 import cc.catsco.android.ui.ConversationScreen
+import cc.catsco.android.ui.MessageTextView
 import cc.catsco.core.*
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -303,8 +304,12 @@ class SendResponsivenessTest {
         fun visibleText(): List<String> = compose.runOnIdle {
             val activity = ActivityLifecycleMonitorRegistry.getInstance().getActivitiesInStage(Stage.RESUMED)
                 .filterIsInstance<MessageReviewActivity>().single()
-            activity.window.decorView.allViews.filterIsInstance<TextView>().filter { it.isShown }.map { it.text.toString() }.toList()
+            activity.window.decorView.allViews.filterIsInstance<TextView>().filter { it.isShown }
+                .map { ((it as? MessageTextView)?.visibleReplyText ?: it.text).toString() }.toList()
         }
+        fun replyView(): MessageTextView = ActivityLifecycleMonitorRegistry.getInstance().getActivitiesInStage(Stage.RESUMED)
+            .filterIsInstance<MessageReviewActivity>().single().window.decorView.allViews
+            .filterIsInstance<MessageTextView>().first { it.isShown && it.text.toString() == opening }
         compose.waitUntil(5_000) { "这是已读的历史回复。" in visibleText() }
         assertNull(model.state.value.replyArrival)
         compose.mainClock.autoAdvance = false
@@ -328,6 +333,18 @@ class SendResponsivenessTest {
             }
             assertFalse(item in visibleText())
             assertFalse(model.state.value.messages.any { it.streaming })
+            val (firstLayout, firstHeight, firstPrefix) = compose.runOnIdle {
+                val view = replyView()
+                Triple(view.layout, view.measuredHeight, view.visibleReplyText.toString())
+            }
+            compose.mainClock.advanceTimeBy(144)
+            compose.runOnIdle {
+                val view = replyView()
+                assertSame(firstLayout, view.layout)
+                assertEquals(firstHeight, view.measuredHeight)
+                assertTrue(view.visibleReplyText.toString().startsWith(firstPrefix))
+                assertTrue(view.visibleReplyText.length > firstPrefix.length)
+            }
             compose.mainClock.advanceTimeBy(3_500)
             compose.waitUntil(5_000) { opening in visibleText() && item in visibleText() }
             assertNull(model.state.value.replyArrival)
