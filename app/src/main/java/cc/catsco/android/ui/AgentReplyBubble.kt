@@ -24,6 +24,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.constrainWidth
 import androidx.compose.ui.unit.constrainHeight
+import kotlinx.coroutines.delay
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -33,9 +34,10 @@ private val bubbleOpeningEasing = CubicBezierEasing(.2f, .8f, .2f, 1f)
 internal fun AgentReplyBubble(
     loading: Boolean,
     modifier: Modifier = Modifier,
-    streaming: Boolean = false,
+    streamedCharacters: Int = 0,
     content: @Composable () -> Unit = {},
 ) {
+    val streaming = streamedCharacters > 0
     val phase = remember { Animatable(if (loading) 0f else 1f) }
     LaunchedEffect(loading, streaming) {
         when {
@@ -57,7 +59,7 @@ internal fun AgentReplyBubble(
             }) {
                 content()
                 if (streaming) {
-                    ReplyStreamDots(Modifier.align(Alignment.BottomEnd).padding(end = 15.dp, bottom = 5.dp))
+                    ReplyStreamDots(streamedCharacters, Modifier.align(Alignment.BottomEnd).padding(end = 15.dp, bottom = 5.dp))
                 }
             }
             if (!streaming && showDots) {
@@ -82,19 +84,23 @@ internal fun AgentReplyBubble(
 }
 
 @Composable
-private fun ReplyStreamDots(modifier: Modifier) {
-    val transition = rememberInfiniteTransition(label = "replyStream")
-    val progress = transition.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
+private fun ReplyStreamDots(characters: Int, modifier: Modifier) {
+    val paused by produceState(false, characters) {
+        value = false
+        delay(450)
+        value = true
+    }
+    val progress = if (paused) rememberInfiniteTransition(label = "replyStream").animateFloat(
+        initialValue = 0f, targetValue = 1f,
         animationSpec = infiniteRepeatable(tween(1100, easing = LinearEasing)),
         label = "replyStreamPhase",
-    )
+    ) else null
     val tint = conversationBubbleTextColor(mine = false)
-    Canvas(modifier.size(18.dp, 4.dp).testTag("agent-stream-indicator")) {
+    Canvas(modifier.size(18.dp, 4.dp).testTag("agent-stream-indicator").graphicsLayer()) {
+        val phase = progress?.value
         repeat(3) { index ->
-            val distance = abs(progress.value - index / 3f)
-            val pulse = (1f - minOf(distance, 1f - distance) * 3f).coerceAtLeast(0f)
+            val distance = phase?.let { abs(it - index / 3f) }
+            val pulse = if (distance == null) .4f else (1f - minOf(distance, 1f - distance) * 3f).coerceAtLeast(0f)
             drawCircle(
                 tint,
                 radius = 1.5.dp.toPx(),

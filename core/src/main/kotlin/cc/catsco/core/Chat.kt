@@ -30,10 +30,20 @@ data class ChatMessage(
 /** Merges HTTP history and socket echoes without replaying a finished stream. */
 class MessageTimeline {
     private val records = mutableMapOf<Long, ChatMessage>()
-    private val streams = linkedMapOf<Pair<String, String>, ChatMessage>()
+    private var orderedRecords: List<ChatMessage>? = null
+    private val streams = linkedMapOf<Pair<String, String>, ReplyStream>()
     private val finalized = mutableSetOf<Pair<String, String>>()
     private val plans = linkedMapOf<String, ChatMessage>()
-    val messages: List<ChatMessage> get() = records.values.sortedBy { it.sequence } + streams.values + plans.values
+    val messages: List<ChatMessage>
+        get() {
+            val retained = orderedRecords ?: records.values.sortedBy { it.sequence }.also { orderedRecords = it }
+            if (streams.isEmpty() && plans.isEmpty()) return retained
+            return buildList(retained.size + streams.size + plans.size) {
+                addAll(retained)
+                streams.values.forEach { add(it.snapshot()) }
+                addAll(plans.values)
+            }
+        }
     var historySyncedThrough: Long = 0
         private set
 
@@ -61,14 +71,8 @@ class MessageTimeline {
         if (message.kind == "stream_delta" || message.streamEvent == "delta") {
             if (stream.isBlank() || streamKey in finalized || message.text.isEmpty()) return
             val prior = streams[streamKey]
-            streams[streamKey] = message.copy(
-                text = prior?.text.orEmpty() + message.text,
-                streaming = true,
-                senderName = message.senderName.ifBlank { prior?.senderName.orEmpty() },
-                turnId = message.turnId.ifBlank { prior?.turnId.orEmpty() },
-                presentationRole = message.presentationRole.ifBlank { prior?.presentationRole.orEmpty() },
-                runId = message.runId.ifBlank { prior?.runId.orEmpty() },
-            )
+            if (prior == null) streams[streamKey] = ReplyStream(message)
+            else prior.append(message)
             return
         }
         if (message.sequence <= 0) return
@@ -77,7 +81,10 @@ class MessageTimeline {
             streams.remove(streamKey)
         }
         val stored = message.copy(streaming = false)
-        if (records[message.sequence] != stored) records[message.sequence] = stored
+        if (records[message.sequence] != stored) {
+            records[message.sequence] = stored
+            orderedRecords = null
+        }
     }
 
     fun merge(history: List<ChatMessage>) = history.sortedBy { it.sequence }.forEach(::receive)
@@ -85,13 +92,46 @@ class MessageTimeline {
     fun finishRunStreams(senderId: String, runId: String): Boolean {
         var changed = false
         for ((key, stream) in streams) {
-            if (stream.streaming && stream.senderId == senderId && stream.runId.ifBlank { stream.turnId } == runId) {
-                streams[key] = stream.copy(streaming = false)
+            val frame = stream.frame
+            if (frame.streaming && frame.senderId == senderId && frame.runId.ifBlank { frame.turnId } == runId) {
+                stream.finish()
                 finalized.add(key)
                 changed = true
             }
         }
         return changed
+    }
+
+    /** Build the full string only when a frame is published to the UI. */
+    private class ReplyStream(first: ChatMessage) {
+        private val text = StringBuilder(first.text)
+        private var dirty = false
+        var frame = first.copy(streaming = true)
+            private set
+
+        fun append(next: ChatMessage) {
+            text.append(next.text)
+            frame = next.copy(
+                streaming = true,
+                senderName = next.senderName.ifBlank { frame.senderName },
+                turnId = next.turnId.ifBlank { frame.turnId },
+                presentationRole = next.presentationRole.ifBlank { frame.presentationRole },
+                runId = next.runId.ifBlank { frame.runId },
+            )
+            dirty = true
+        }
+
+        fun snapshot(): ChatMessage {
+            if (dirty) {
+                frame = frame.copy(text = text.toString())
+                dirty = false
+            }
+            return frame
+        }
+
+        fun finish() {
+            frame = snapshot().copy(streaming = false)
+        }
     }
 }
 

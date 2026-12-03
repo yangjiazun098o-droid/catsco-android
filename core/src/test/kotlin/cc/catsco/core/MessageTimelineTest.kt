@@ -47,6 +47,26 @@ class MessageTimelineTest {
         assertFalse(timeline.messages.single().streaming)
     }
 
+    @Test fun batchedDeltasDoNotChangePublishedSnapshotsAndFinishKeepsAllText() {
+        val timeline = MessageTimeline()
+        val question = ChatMessage(1, "1", "Me", "Question")
+        val chunk = ChatMessage(0, "9", "Agent", "Hello", "stream_delta", "reply", "delta",
+            presentationRole = "reply", runId = "run")
+        timeline.receive(question)
+        timeline.receive(chunk)
+        val first = timeline.messages
+        timeline.receive(chunk.copy(text = " ", senderName = "", runId = ""))
+        timeline.receive(chunk.copy(text = "world", senderName = "", runId = ""))
+        assertTrue(timeline.finishRunStreams("9", "run"))
+        val finished = timeline.messages
+        assertSame(first.first(), finished.first())
+        assertEquals("Hello", first.last().text)
+        assertTrue(first.last().streaming)
+        assertEquals("Hello world", finished.last().text)
+        assertEquals("Agent", finished.last().senderName)
+        assertFalse(finished.last().streaming)
+    }
+
     @Test fun cancelledStreamDoesNotEraseFinalMessages() {
         val timeline = MessageTimeline()
         timeline.receive(ChatMessage(2, "1", "Me", "question"))

@@ -51,6 +51,8 @@ import org.commonmark.node.Paragraph
 import org.commonmark.node.SoftLineBreak
 import org.commonmark.node.Text as MarkdownLiteral
 import org.commonmark.node.Code
+import org.commonmark.node.Emphasis
+import org.commonmark.node.StrongEmphasis
 import org.commonmark.ext.gfm.tables.TableBlock
 import org.commonmark.ext.gfm.tables.TableHead
 import org.commonmark.ext.gfm.tables.TableCell
@@ -62,14 +64,72 @@ private data class ConversationProjection(val turns: List<MessageTurn>, val mess
 
 // CommonMark nodes contain content only. Keep them within the current conversation.
 private class MarkdownDocuments {
+    private data class StreamingDocument(val text: String, val blocks: List<Node>)
+
     private val parser = org.commonmark.parser.Parser.builder()
         .extensions(listOf(org.commonmark.ext.gfm.tables.TablesExtension.create())).build()
     private val documents = object : android.util.LruCache<String, List<Node>>(192_000) {
         override fun sizeOf(key: String, value: List<Node>) = key.length.coerceAtLeast(1)
     }
-    fun cached(text: String): List<Node>? = documents.get(text)
+    private val streamFrames = android.util.LruCache<String, List<Node>>(12)
+    private var activeReplies = emptyMap<String, List<StreamingDocument>>()
+
+    fun cached(text: String): List<Node>? = streamFrames.get(text) ?: documents.get(text)
+
     fun parse(text: String): List<Node> = cached(text) ?: parser.parse(normalizeMessageMarkdown(text)).children()
         .also { documents.put(text, it) }
+
+    fun prepareStreamingReplies(turns: List<MessageTurn>) {
+        val next = mutableMapOf<String, List<StreamingDocument>>()
+        for (turn in turns) {
+            if (turn.assistant && turn.streaming) {
+                next[turn.key] = prepareReply(turn.text, activeReplies[turn.key].orEmpty())
+            }
+        }
+        if (next.isEmpty() && activeReplies.isNotEmpty()) {
+            turns.lastOrNull()?.takeIf { it.assistant && !it.streaming }?.let { final ->
+                prepareReply(final.text, activeReplies[final.key] ?: activeReplies.values.singleOrNull().orEmpty())
+            }
+        }
+        activeReplies = next
+    }
+
+    private fun prepareReply(texts: List<String>, previous: List<StreamingDocument>): List<StreamingDocument> =
+        texts.mapIndexed { index, text ->
+            val prior = previous.getOrNull(index)
+            val document = if (prior?.text == text) prior else {
+                val parsed = parser.parse(normalizeMessageMarkdown(text)).children()
+                val blocks = parsed.mapIndexed { blockIndex, block ->
+                    // Detach top-level blocks so reused nodes retain only their own subtree.
+                    block.unlink()
+                    val old = prior?.blocks?.getOrNull(blockIndex)
+                    if (old != null && sameStreamingBlock(block, old)) old else block
+                }
+                StreamingDocument(text, blocks)
+            }
+            streamFrames.put(text, document.blocks)
+            document
+        }
+}
+
+private fun sameStreamingBlock(current: Node, previous: Node): Boolean {
+    if (current.javaClass != previous.javaClass) return false
+    when (current) {
+        is MarkdownLiteral -> return current.literal == (previous as MarkdownLiteral).literal
+        is Code -> return current.literal == (previous as Code).literal
+        is HardLineBreak, is SoftLineBreak -> return true
+        is Heading -> if (current.level != (previous as Heading).level) return false
+        is Paragraph, is Emphasis, is StrongEmphasis -> Unit
+        else -> return false
+    }
+    var child = current.firstChild
+    var priorChild = previous.firstChild
+    while (child != null && priorChild != null) {
+        if (!sameStreamingBlock(child, priorChild)) return false
+        child = child.next
+        priorChild = priorChild.next
+    }
+    return child == null && priorChild == null
 }
 private val LocalMarkdownDocuments = staticCompositionLocalOf<MarkdownDocuments?> { null }
 internal val LocalMarkdownForeground = staticCompositionLocalOf { Color.Unspecified }
@@ -98,9 +158,7 @@ fun ConversationScreen(state: WorkspaceState, model: WorkspaceViewModel, modifie
             snapshotFlow { input }.conflate().collect { next ->
                 value = withContext(Dispatchers.Default) {
                     val grouped = projectMessages(next.messages, userId, next.names.keys, next.names, next.followups, cache)
-                    grouped.filter { it.assistant && it.streaming }.forEach { turn ->
-                        turn.text.forEach(documents::parse)
-                    }
+                    documents.prepareStreamingReplies(grouped)
                     grouped.lastOrNull()?.takeIf { it.assistant && !it.streaming }?.text
                         ?.filter { it.length >= 1200 }?.forEach(documents::parse)
                     ConversationProjection(grouped, next.messages)

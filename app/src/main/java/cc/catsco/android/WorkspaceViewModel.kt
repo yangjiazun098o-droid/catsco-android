@@ -45,7 +45,6 @@ private val cachedAccountPages = setOf("commercial", "commercial-plans", "commer
 private const val AccountPageCacheMillis = 60_000L
 private const val RecentHistoryLimit = 8
 private const val RecentHistoryCharLimit = 256 * 1024
-private const val StreamReplyFrameMillis = 48L
 private data class RecentHistory(val messages: List<ChatMessage>, val syncedThrough: Long)
 private data class CachedAccountPage(val resource: ResourceState, val loadedAt: Long)
 private data class TaskStop(val topic: String, val agentId: String, val runId: String)
@@ -1318,16 +1317,25 @@ class WorkspaceViewModel internal constructor(application: Application, private 
         }
         if (message != null && showingLive) {
             timeline.receive(message)
-            val repeatedDelta = (message.kind == "stream_delta" || message.streamEvent == "delta") &&
-                state.messages.any { it.streaming && it.text.isNotBlank() && it.senderId == message.senderId && it.streamId == message.streamId }
-            if (!repeatedDelta) {
+            val publishedStream = if (message.kind == "stream_delta" || message.streamEvent == "delta") {
+                state.messages.lastOrNull {
+                    it.streaming && it.senderId == message.senderId && it.streamId == message.streamId && it.text.isNotBlank()
+                }
+            } else null
+            if (publishedStream == null) {
                 streamingPublishJob?.cancel()
                 streamingPublishJob = null
                 mutable.update { it.withTimeline(topic, timeline.messages) }
             } else if (streamingPublishJob?.isActive != true) {
                 val liveTimeline = timeline
+                // A longer bubble takes more work to lay out. Keep the first and final frames immediate.
+                val frameDelay = when {
+                    publishedStream.text.length >= 2400 -> 128L
+                    publishedStream.text.length >= 900 -> 88L
+                    else -> 48L
+                }
                 streamingPublishJob = viewModelScope.launch {
-                    delay(StreamReplyFrameMillis)
+                    delay(frameDelay)
                     val current = mutable.value
                     if (timeline === liveTimeline && timelineTopic == topic && current.page == "chat/$topic" && current.messageTarget == 0L) {
                         mutable.update { it.withTimeline(topic, liveTimeline.messages) }

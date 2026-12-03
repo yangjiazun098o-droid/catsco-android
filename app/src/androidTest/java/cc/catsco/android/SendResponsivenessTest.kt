@@ -49,6 +49,7 @@ import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.RecordedRequest
 import okhttp3.tls.HandshakeCertificates
+import okhttp3.tls.decodeCertificatePem
 import okhttp3.tls.HeldCertificate
 import org.json.JSONArray
 import org.json.JSONObject
@@ -151,6 +152,81 @@ class SendResponsivenessTest {
     @After fun close() {
         application.commitGate?.countDown()
         instrumentation.runOnMainSync { store.clear() }
+    }
+
+    @Test fun candidateGatewayDeliversRuntimeReplyBeforeCompletion() {
+        val args = InstrumentationRegistry.getArguments()
+        val port = args.getString("streamQaPort")
+        org.junit.Assume.assumeTrue("Requires a loopback CatsCo gateway and runtime", !port.isNullOrBlank())
+        val origin = "https://127.0.0.1:$port"
+        val certificate = ("-----BEGIN CERTIFICATE-----\n${args.getString("streamQaCertificate")}\n" +
+            "-----END CERTIFICATE-----").decodeCertificatePem()
+        val tls = HandshakeCertificates.Builder().addTrustedCertificate(certificate).build()
+        val client = OkHttpClient.Builder().sslSocketFactory(tls.sslSocketFactory(), tls.trustManager).build()
+        val opening = "小猫推开了书店的门。"
+        val middle = "窗边的读者听见了铃声。".repeat(20)
+        val paragraphs = (1..48).map { "第${it}段：" + "小猫在最旧的一页上睡着了。".repeat(4) }
+        fun signal(step: Int) {
+            client.newCall(okhttp3.Request.Builder().url("$origin/qa/stage?step=$step").build()).execute().use {
+                assertTrue("Gateway checkpoint $step returned ${it.code}", it.isSuccessful)
+            }
+        }
+        fun visibleBody(text: String) = compose.waitUntil(20_000) {
+            compose.runOnIdle {
+                val activity = ActivityLifecycleMonitorRegistry.getInstance().getActivitiesInStage(Stage.RESUMED)
+                    .filterIsInstance<MessageReviewActivity>().singleOrNull() ?: return@runOnIdle false
+                activity.window.decorView.allViews.filterIsInstance<TextView>()
+                    .count { it.isShown && it.text.toString() == text } == 1
+            }
+        }
+        session = Session(ServerAddress.parse(origin), args.getString("streamQaToken").orEmpty(), "7", "QA")
+        show(runningConversation = true, liveRepository = HttpWorkspaceRepository(client))
+        val frameThread = android.os.HandlerThread("stream-qa-frames").apply { start() }
+        val frames = CopyOnWriteArrayList<Pair<Long, Long>>()
+        val listener = android.view.Window.OnFrameMetricsAvailableListener { _, frame, _ ->
+            val budget = if (android.os.Build.VERSION.SDK_INT >= 31) frame.getMetric(android.view.FrameMetrics.DEADLINE) else 0L
+            frames.add(frame.getMetric(android.view.FrameMetrics.TOTAL_DURATION) to budget)
+        }
+        val window = compose.runOnIdle {
+            ActivityLifecycleMonitorRegistry.getInstance().getActivitiesInStage(Stage.RESUMED)
+                .filterIsInstance<MessageReviewActivity>().single().window.also {
+                    it.addOnFrameMetricsAvailableListener(listener, android.os.Handler(frameThread.looper))
+                }
+        }
+        compose.runOnIdle { model.foreground(true) }
+        try {
+            compose.waitUntil(15_000) { model.state.value.connection == "已连接" }
+            signal(1)
+            visibleBody(opening)
+            compose.onNodeWithTag("agent-stream-indicator").assertIsDisplayed()
+            signal(2)
+            visibleBody(middle)
+            compose.onNodeWithTag("agent-stream-indicator").assertIsDisplayed()
+            frames.clear()
+            signal(3)
+            visibleBody(paragraphs.last())
+            compose.onNodeWithTag("agent-stream-indicator").assertIsDisplayed()
+            assertTrue(model.state.value.messages.any { it.streaming && it.text.endsWith(paragraphs.last()) })
+            val sampled = frames.toList()
+            val durations = sampled.map { it.first }.filter { it > 0 }.sorted()
+            if (durations.isNotEmpty()) {
+                val missed = sampled.count { (duration, budget) -> budget > 0 && duration > budget }
+                val p95 = durations[(durations.size - 1) * 95 / 100] / 1_000_000.0
+                val max = durations.last() / 1_000_000.0
+                android.util.Log.i("CatsCoStreamQA", "port=$port frames=${durations.size} exceededDeadline=$missed p95Ms=$p95 maxMs=$max")
+            }
+            signal(4)
+            visibleBody("故事讲完了。")
+            compose.onNodeWithTag("agent-stream-indicator").assertDoesNotExist()
+            assertFalse(model.state.value.messages.any { it.streaming })
+            signal(5)
+        } finally {
+            compose.runOnIdle {
+                window.removeOnFrameMetricsAvailableListener(listener)
+                model.foreground(false)
+            }
+            frameThread.quitSafely()
+        }
     }
 
     @Test fun aLiveSocketShowsReplyFragmentsBeforeTheFinalMarkdownMessage() {
