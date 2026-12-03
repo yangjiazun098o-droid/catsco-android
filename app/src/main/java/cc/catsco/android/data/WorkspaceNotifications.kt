@@ -47,7 +47,7 @@ internal fun conversationRunStatus(value: JSONObject, fallbackTopic: String = ""
     val time = notificationTimestamp(value.optString("updated_at"))
     if (runId.isBlank() || time == 0L) return null
     return ConversationRunStatus(topic, runId, value.first("state"), value.first("summary"), value.first("error"),
-        value.first("source_uid").removePrefix("usr"), time)
+        value.first("source_uid").removePrefix("usr"), time, notificationTimestamp(value.optString("expires_at")))
 }
 
 private fun notificationTimestamp(value: String): Long =

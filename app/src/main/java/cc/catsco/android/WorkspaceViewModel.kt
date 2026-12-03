@@ -50,6 +50,10 @@ private class PendingHistoryWrite(val topic: String, var snapshot: RecentHistory
 private data class CachedAccountPage(val resource: ResourceState, val loadedAt: Long)
 private data class TaskStop(val topic: String, val agentId: String, val runId: String)
 
+private val ConversationRunStatus.canStopNow: Boolean
+    get() = state in setOf("running", "waiting") && (sourceId.toLongOrNull() ?: 0) > 0 &&
+        (expiresAt == 0L || expiresAt > System.currentTimeMillis())
+
 private data class AccountCacheWrite(
     val session: Session,
     val write: AccountStorage.() -> Unit,
@@ -1320,6 +1324,7 @@ class WorkspaceViewModel internal constructor(application: Application, private 
             return
         }
         val aggregateFrame = event.optJSONObject("task_status")
+            ?: event.optJSONObject("ctrl")?.optJSONObject("params")?.optJSONObject("task_status")
         val sourceStatus = event.optJSONObject("task_status_source")?.let { conversationRunStatus(it) }
         val aggregate = aggregateFrame?.let { conversationRunStatus(it) }
             ?: sourceStatus?.takeIf { !it.isRunning && aggregateFrame?.optString("state") == "idle" }
@@ -2007,39 +2012,55 @@ class WorkspaceViewModel internal constructor(application: Application, private 
         if (state.preview || !state.conversationRunning || pendingTaskStop != null) return
         val topic = state.page.removePrefix("chat/")
         val conversation = state.workspace.conversations.find { it.id == topic }
-        val run = conversation?.runStatus?.takeIf { it.isRunning }
-        val agent = run?.sourceId?.takeIf { it.toLongOrNull() != null } ?: conversation?.agentId.orEmpty()
-        val expectedRunId = run?.runId.orEmpty()
-        val stop = TaskStop(topic, agent, expectedRunId)
+        val run = conversation?.runStatus?.takeIf { it.canStopNow }
+        var stop = TaskStop(topic, run?.sourceId ?: conversation?.agentId.orEmpty(), run?.runId.orEmpty())
         val epoch = generation
         pendingTaskStop = stop
         mutable.update { it.copy(stoppingTopic = topic, error = null, notice = null) }
         stopJob = viewModelScope.launch {
             try {
-                if (!channel.stop(topic, agent, expectedRunId)) {
+                if (channel.canSendControl && stop.runId.isEmpty()) {
+                    val latest = repository.conversations(session).firstOrNull { it.id == topic }?.runStatus
+                    currentCoroutineContext().ensureActive()
+                    if (epoch != generation || mutable.value.page != "chat/$topic") return@launch
+                    if (latest == null || !latest.canStopNow) {
+                        refreshConversations()
+                        notice("没有找到仍在执行的这轮任务，正在同步最新进度。")
+                        return@launch
+                    }
+                    stop = TaskStop(topic, latest.sourceId, latest.runId)
+                    pendingTaskStop = stop
+                }
+                val dispatch = channel.stop(topic, stop.agentId, stop.runId)
+                if (dispatch == StopDispatch.Unavailable) {
                     val controlId = UUID.randomUUID().toString()
                     val receipt = try {
                         request(session, "/api/messages/stop", method = "POST", body = JSONObject()
                             .put("topic_id", topic).put("control_id", controlId)
-                            .put("target_bot_uid", agent.toLongOrNull())
-                            .put("expected_run_id", expectedRunId.ifBlank { null }))
+                            .put("target_bot_uid", stop.agentId.toLongOrNull())
+                            .put("expected_run_id", stop.runId.ifBlank { null }))
                     } catch (error: ApiFailure) {
                         if (error.status !in setOf(404, 405, 501)) throw error
-                        if (expectedRunId.isNotEmpty()) throw IllegalStateException("当前服务器暂不支持按运行编号停止任务，请刷新查看最新状态。")
+                        if (realtimeFallback) throw IllegalStateException("服务器尚未开放安卓实时连接，停止请求未送达。")
+                        if (channel.canSendControl) throw IllegalStateException("当前服务器不支持停止这轮任务，请刷新查看最新状态。")
                         throw IllegalStateException("当前服务器需要实时连接才能停止任务，请恢复连接后重试。")
                     }
                     check(receipt.optString("control_id") == controlId && receipt.optString("topic_id") == topic &&
-                        (expectedRunId.isEmpty() || receipt.optString("expected_run_id") == expectedRunId)) {
+                        (stop.runId.isEmpty() || receipt.optString("expected_run_id") == stop.runId)) {
                         "停止请求尚未确认，请检查任务状态。"
                     }
                 }
-                if (epoch == generation) {
+                if (epoch == generation && pendingTaskStop === stop) {
                     refreshConversations()
                     if (mutable.value.page == "chat/$topic") loadMessages(quiet = true)
-                    delay(20_000)
+                    delay(30_000)
                     if (pendingTaskStop === stop) {
                         refreshConversations()
-                        notice("尚未收到任务结束状态，请查看最新进度。")
+                        notice(when (dispatch) {
+                            StopDispatch.AgentAccepted -> "Agent 已收到停止请求，尚未确认退出，可以稍后重试。"
+                            StopDispatch.Forwarded -> "停止请求已转发，尚未确认 Agent 已停止。"
+                            StopDispatch.Unavailable -> "尚未收到任务结束状态，请查看最新进度。"
+                        })
                     }
                 }
             } catch (canceled: CancellationException) { throw canceled }

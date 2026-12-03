@@ -72,6 +72,7 @@ data class ConversationRunStatus(
     val error: String,
     val sourceId: String,
     val updatedAt: Long,
+    val expiresAt: Long = 0,
 )
 data class Project(val id: String, val name: String)
 data class Workspace(val employees: List<Employee> = emptyList(), val conversations: List<Conversation> = emptyList(), val projects: List<Project> = emptyList())

@@ -7,6 +7,8 @@ import org.json.JSONObject
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
+internal enum class StopDispatch { Unavailable, Forwarded, AgentAccepted }
+
 class RealtimeChannel(
     private val client: WebSocket.Factory,
     private val scope: CoroutineScope,
@@ -19,6 +21,7 @@ class RealtimeChannel(
     private var retry: Job? = null
     @Volatile private var activeTopic = ""
     @Volatile private var connected = false
+    internal val canSendControl get() = connected
     @Volatile private var runScopedStop = false
     private val pending = ConcurrentHashMap<String, CompletableDeferred<JSONObject>>()
     private val taskStops = ConcurrentHashMap<String, TaskStopReceipt>()
@@ -121,16 +124,16 @@ class RealtimeChannel(
         if (sequence > 0) socket?.send(JSONObject().put("note", JSONObject().put("topic", topic).put("what", "read").put("seq", sequence)).toString())
     }
 
-    suspend fun stop(topic: String, agentId: String, expectedRunId: String): Boolean {
+    internal suspend fun stop(topic: String, agentId: String, expectedRunId: String): StopDispatch {
         val target = agentId.toLongOrNull()?.takeIf { it > 0 }
-        if (connected && target != null && expectedRunId.isNotEmpty() && stopTask(topic, target, expectedRunId)) return true
-        if (!connected || (expectedRunId.isNotEmpty() && !runScopedStop)) return false
+        if (!connected || target == null || expectedRunId.isEmpty()) return StopDispatch.Unavailable
+        val dispatch = stopTask(topic, target, expectedRunId)
+        if (dispatch != StopDispatch.Unavailable || !runScopedStop) return dispatch
         val id = UUID.randomUUID().toString()
         val waiter = CompletableDeferred<JSONObject>()
         pending[id] = waiter
         val metadata = JSONObject().put("stream_id", "cancel-$id").put("stream_event", "cancel").put("control", "interrupt")
-        agentId.toLongOrNull()?.let { metadata.put("target_bot_uid", it) }
-        if (expectedRunId.isNotEmpty()) metadata.put("expected_run_id", expectedRunId)
+        metadata.put("target_bot_uid", target).put("expected_run_id", expectedRunId)
         val message = JSONObject().put("pub", JSONObject().put("id", id).put("topic", topic).put("type", "stream_cancel")
             .put("msg_type", "stream_cancel").put("content", "").put("metadata", metadata))
         try {
@@ -142,43 +145,46 @@ class RealtimeChannel(
                 "停止请求尚未确认，请检查任务状态。"
             }
         } finally { pending.remove(id) }
-        return true
+        return StopDispatch.Forwarded
     }
 
-    private suspend fun stopTask(topic: String, agentId: Long, runId: String): Boolean {
+    private suspend fun stopTask(topic: String, agentId: Long, runId: String): StopDispatch {
         val id = UUID.randomUUID().toString()
+        val requestId = "task-${UUID.randomUUID()}"
         val waiter = CompletableDeferred<JSONObject>()
         val receipt = TaskStopReceipt(topic, agentId.toString(), runId)
-        val metadata = JSONObject().put("stream_id", id).put("run_id", runId)
+        val metadata = JSONObject().put("stream_id", requestId).put("run_id", runId)
             .put("target_bot_uid", agentId).put("control", "stop_task")
         val packet = JSONObject().put("pub", JSONObject().put("id", id).put("topic", topic)
             .put("type", "stream_delta").put("content", "").put("metadata", metadata))
         pending[id] = waiter
-        taskStops[id] = receipt
+        taskStops[requestId] = receipt
         try {
-            if (socket?.send(packet.toString()) != true) return false
+            if (socket?.send(packet.toString()) != true) return StopDispatch.Unavailable
             val ack = try { withTimeoutOrNull(10_000) { waiter.await() } }
             catch (error: ApiFailure) {
-                if (error.status in setOf(404, 405)) return false
-                if (error.status == 501 && runScopedStop) return false
+                if (error.status in setOf(404, 405)) return StopDispatch.Unavailable
+                if (error.status == 501 && runScopedStop) return StopDispatch.Unavailable
                 if (error.status == 501) error("当前 Agent 版本暂不支持停止任务。")
                 if (error.status == 503) error("Agent 的实时连接暂不可用，请稍后重试。")
                 throw error
             }
             val params = ack?.optJSONObject("params")
-            if (ack?.optInt("code") == 200 && ack.optString("topic") == topic && params?.optString("stream_id") == id) return false
+            if (ack?.optInt("code") == 200 && ack.optString("topic") == topic && params?.optString("stream_id") == requestId) return StopDispatch.Unavailable
             check(ack?.optInt("code") == 202 && ack.optString("topic") == topic &&
-                params?.optString("stream_id") == id && params.optString("task_control") == "task-control.v1") {
+                params?.optString("stream_id") == requestId && params.optString("task_control") == "task-control.v1") {
                 "停止请求尚未确认，请检查任务状态。"
             }
+            // Legacy Agents report their terminal run state without a task-control receipt.
+            if (params.optString("stop_transport") == "stream_cancel") return StopDispatch.Forwarded
             when (withTimeoutOrNull(10_000) { receipt.result.await() }) {
-                "accepted" -> return true
+                "accepted" -> return StopDispatch.AgentAccepted
                 "rejected", "expired" -> error("Agent 未接受停止请求，请查看任务状态后重试。")
                 else -> error("尚未收到 Agent 的停止确认，请查看任务状态。")
             }
         } finally {
             pending.remove(id)
-            taskStops.remove(id)
+            taskStops.remove(requestId)
         }
     }
 

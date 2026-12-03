@@ -292,6 +292,63 @@ class SendResponsivenessTest {
         }
     }
 
+    @Test fun stopUsesTheCurrentRunAndWaitsForAnAuthoritativeTerminalReceipt() {
+        val certificate = HeldCertificate.Builder().addSubjectAlternativeName("localhost").addSubjectAlternativeName("127.0.0.1").build()
+        val serverTls = HandshakeCertificates.Builder().heldCertificate(certificate).build()
+        val clientTls = HandshakeCertificates.Builder().addTrustedCertificate(certificate.certificate).build()
+        val socket = CompletableFuture<WebSocket>()
+        val command = CompletableFuture<JSONObject>()
+        val initial = Conversation("grp_700", "Task", agentId = "9", active = true)
+        val liveRun = ConversationRunStatus("grp_700", "active-run", "running", "", "", "10", 1_767_225_600_000L)
+        var reportedConversation = initial
+        conversationResponse = { listOf(reportedConversation) }
+        MockWebServer().use { server ->
+            server.useHttps(serverTls.sslSocketFactory(), false)
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    if (request.path != "/v0/channels") return MockResponse().setResponseCode(404)
+                    return MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
+                        override fun onOpen(webSocket: WebSocket, response: Response) { socket.complete(webSocket) }
+                        override fun onMessage(webSocket: WebSocket, text: String) {
+                            JSONObject(text).optJSONObject("pub")?.let(command::complete)
+                        }
+                    })
+                }
+            }
+            server.start()
+            session = session.copy(server = ServerAddress.parse(server.url("/").toString()), token = "local-stop-test")
+            val client = OkHttpClient.Builder().sslSocketFactory(clientTls.sslSocketFactory(), clientTls.trustManager).build()
+            show(runningConversation = true, liveRepository = HttpWorkspaceRepository(client))
+            compose.runOnIdle { model.foreground(true) }
+            try {
+                val connected = socket.get(10, TimeUnit.SECONDS)
+                compose.waitUntil(5_000) { model.state.value.connection == "已连接" && model.state.value.messages.size == 2 }
+                assertNull(model.state.value.workspace.conversations.single().runStatus)
+                compose.runOnIdle { reportedConversation = initial.copy(runStatus = liveRun) }
+                compose.onNodeWithContentDescription("停止生成").performClick()
+                val pub = command.get(5, TimeUnit.SECONDS)
+                val id = pub.getString("id")
+                val metadata = pub.getJSONObject("metadata")
+                val requestId = metadata.getString("stream_id")
+                assertEquals("stop_task", metadata.getString("control"))
+                assertEquals("active-run", metadata.getString("run_id"))
+                assertEquals(10, metadata.getInt("target_bot_uid"))
+                connected.send("""{"ctrl":{"id":"$id","topic":"grp_700","code":202,"params":{"stream_id":"$requestId","task_control":"task-control.v1"}}}""")
+                connected.send("""{"data":{"topic":"grp_700","from":"usr10","metadata":{"stream_id":"$requestId","run_id":"active-run","stream_event":"task_control","control":"task_control_result","result":"accepted"}}}""")
+                compose.onNodeWithContentDescription("正在停止").assertIsNotEnabled()
+                assertTrue(model.state.value.conversationRunning)
+                assertNull(model.state.value.notice)
+                connected.send("""{"ctrl":{"code":200,"params":{"task_status":{"topic_id":"grp_700","run_id":"active-run","source_uid":10,"state":"cancelled","updated_at":"2026-01-01T00:00:02Z"}}}}""")
+                compose.waitUntil(5_000) { model.state.value.notice == "任务已停止。" && !model.state.value.conversationRunning }
+                assertTrue(model.state.value.stoppingTopic.isEmpty())
+                compose.onNodeWithContentDescription("停止生成").assertDoesNotExist()
+                assertTrue(requests.isEmpty())
+            } finally {
+                compose.runOnIdle { model.foreground(false) }
+            }
+        }
+    }
+
     @Test fun newlyPolledReplyRevealsInPlaceAndHistoryOpensFullyShown() {
         val opening = "海边旧书店今天开门很早，店员正在整理橱窗里的几本旧书。"
         val item = "小猫挑中了最薄的一本。"
