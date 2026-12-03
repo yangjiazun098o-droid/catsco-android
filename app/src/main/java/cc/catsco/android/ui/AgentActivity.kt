@@ -29,20 +29,42 @@ import androidx.compose.ui.unit.sp
 import cc.catsco.android.R
 import cc.catsco.android.data.MessageTurn
 
-internal fun agentActivityLabel(turn: MessageTurn, active: Boolean, stopping: Boolean): String? {
+internal enum class AgentReplyStatus(val label: String, val loading: Boolean = false, val spokenOnly: Boolean = false) {
+    Waiting("等待回复", loading = true, spokenOnly = true),
+    Thinking("正在思考", loading = true, spokenOnly = true),
+    Generating("正在生成", loading = true, spokenOnly = true),
+    Working("正在执行", loading = true),
+    Queued("等待执行", loading = true),
+    Stopping("正在停止"),
+    StopRequested("等待停止确认"),
+    Failed("执行失败"),
+    Stopped("已停止"),
+    Paused("已暂停"),
+    WaitingForInput("等待输入"),
+    Disconnected("连接已断开"),
+    Completed("已完成"),
+}
+
+internal fun agentReplyStatus(turn: MessageTurn, active: Boolean, stopping: Boolean): AgentReplyStatus? {
     if (!turn.assistant) return null
-    if (stopping) return "正在停止"
-    if (!active && !turn.streaming) return null
+    if (stopping && turn.executionState != "stop-requested") return AgentReplyStatus.Stopping
+    val running = active || turn.streaming
     return when (turn.executionState) {
-        "failed", "completed", "replied", "cancelled", "stopped", "paused", "waiting_for_input", "disconnected" -> null
-        "stopping", "stop-requested" -> "正在停止"
-        "queued", "waiting" -> "等待执行"
-        "awaiting_reply" -> "等待回复"
+        "failed" -> AgentReplyStatus.Failed
+        "completed", "replied" -> AgentReplyStatus.Completed.takeIf { turn.hasProcess }
+        "cancelled", "stopped" -> AgentReplyStatus.Stopped
+        "paused" -> AgentReplyStatus.Paused
+        "waiting_for_input" -> AgentReplyStatus.WaitingForInput
+        "disconnected" -> AgentReplyStatus.Disconnected
+        "stopping" -> AgentReplyStatus.Stopping
+        "stop-requested" -> AgentReplyStatus.StopRequested
+        "queued", "waiting" -> AgentReplyStatus.Queued
+        "awaiting_reply" -> AgentReplyStatus.Waiting.takeIf { running }
         else -> when {
-            turn.text.isNotEmpty() -> "正在生成"
-            turn.hasProcess -> "正在执行"
-            turn.streaming -> "正在生成"
-            else -> "正在思考"
+            running && (turn.text.isNotEmpty() || turn.streaming) -> AgentReplyStatus.Generating
+            turn.hasProcess && (running || turn.executionState == "running") -> AgentReplyStatus.Working
+            running -> AgentReplyStatus.Thinking
+            else -> null
         }
     }
 }
@@ -84,14 +106,14 @@ internal fun exchangeDotPositions(progress: Float): List<Offset> {
 }
 
 @Composable
-internal fun AgentMessageHeader(name: String, status: String?) {
-    val spokenStatus = status?.takeIf { it == "等待回复" || it == "正在思考" || it == "正在生成" }
+internal fun AgentMessageHeader(name: String, status: AgentReplyStatus?) {
+    val spokenStatus = status?.takeIf { it.spokenOnly }?.label
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(11.dp)) {
         Text(name, Modifier.weight(1f, fill = false).then(
             if (spokenStatus != null) Modifier.semantics { stateDescription = spokenStatus } else Modifier
         ), fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
             maxLines = 1, overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurface)
-        if (status != null && spokenStatus == null) Text(status, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        if (status != null && spokenStatus == null) Text(status.label, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
 
@@ -119,7 +141,7 @@ internal fun AgentExchangeDots() {
 @Composable
 internal fun AgentPendingReply(name: String, stopping: Boolean) {
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        AgentMessageHeader(name.ifBlank { "Agent" }, if (stopping) "正在停止" else "正在思考")
+        AgentMessageHeader(name.ifBlank { "Agent" }, if (stopping) AgentReplyStatus.Stopping else AgentReplyStatus.Thinking)
         if (!stopping) AgentLoadingBubble()
     }
 }

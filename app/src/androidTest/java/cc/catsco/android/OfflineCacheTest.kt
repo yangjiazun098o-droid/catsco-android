@@ -7,6 +7,7 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
 import androidx.test.platform.app.InstrumentationRegistry
 import cc.catsco.android.data.AccountStorage
+import cc.catsco.android.data.chatMessage
 import cc.catsco.core.ServerAddress
 import cc.catsco.core.Session
 import cc.catsco.core.WorkspaceRepository
@@ -19,7 +20,9 @@ import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertTrue
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertNotNull
 import org.junit.Test
+import org.json.JSONObject
 import java.util.UUID
 
 class OfflineCacheTest {
@@ -103,6 +106,33 @@ class OfflineCacheTest {
             for (key in draftKeys) assertNull(storage.read(session, key))
             for (key in retained) assertEquals(key, storage.read(session, key))
             assertEquals("other account", storage.read(anotherAccount, "workspace"))
+        } finally {
+            context.deleteSharedPreferences("$prefix.encrypted_workspace")
+        }
+    }
+
+    @Test fun historyEvictsOldEntriesWithinTheCurrentAccountBudget() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val prefix = "history-budget-${UUID.randomUUID()}"
+        val storage = AccountStorage(object : ContextWrapper(context) {
+            override fun getSharedPreferences(name: String, mode: Int): SharedPreferences =
+                context.getSharedPreferences("$prefix.$name", mode)
+        })
+        val session = Session(ServerAddress.parse("https://example.test"), "fixture", "1", "测试")
+        val other = session.copy(userId = "2")
+        val large = chatMessage(JSONObject().put("seq", 1).put("content", "a".repeat(1_650_000)))
+        try {
+            storage.write(session, "draft:grp_a", "未发送草稿")
+            storage.write(other, "messages:grp_a", "其他账号历史")
+            storage.saveHistory(session, "grp_a", 1, listOf(large))
+            storage.saveHistory(session, "grp_b", 1, listOf(large))
+            assertNull(storage.read(session, "messages:grp_a"))
+            assertNotNull(storage.read(session, "messages:grp_b"))
+            assertEquals("未发送草稿", storage.read(session, "draft:grp_a"))
+            assertEquals("其他账号历史", storage.read(other, "messages:grp_a"))
+            storage.clearOfflineData(session, includeDrafts = false)
+            assertNull(storage.read(session, "messages:grp_b"))
+            assertEquals("未发送草稿", storage.read(session, "draft:grp_a"))
         } finally {
             context.deleteSharedPreferences("$prefix.encrypted_workspace")
         }

@@ -19,6 +19,9 @@ import javax.crypto.spec.GCMParameterSpec
 
 internal data class VoiceDraftAudio(val pcm: ByteArray, val insertedText: String)
 
+private const val HistoryCacheBytes = 4 * 1024 * 1024
+private const val HistoryCacheTopics = 40
+
 class AccountStorage(context: Context) {
     private val prefs = context.getSharedPreferences("encrypted_workspace", Context.MODE_PRIVATE)
     private val voiceDrafts = File(context.noBackupFilesDir, "voice-drafts")
@@ -37,11 +40,44 @@ class AccountStorage(context: Context) {
         }
     }
 
-    fun write(session: Session, name: String, value: String) {
+    private fun encrypt(value: String): String {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding").apply { init(Cipher.ENCRYPT_MODE, key) }
         val bytes = cipher.doFinal(value.toByteArray())
-        val encoded = Base64.encodeToString(cipher.iv, Base64.NO_WRAP) + ":" + Base64.encodeToString(bytes, Base64.NO_WRAP)
-        check(prefs.edit().putString(prefix(session) + name, encoded).commit()) { "无法保存本机草稿。" }
+        return Base64.encodeToString(cipher.iv, Base64.NO_WRAP) + ":" + Base64.encodeToString(bytes, Base64.NO_WRAP)
+    }
+
+    fun write(session: Session, name: String, value: String) {
+        check(prefs.edit().putString(prefix(session) + name, encrypt(value)).commit()) { "无法保存本机草稿。" }
+    }
+
+    internal fun saveHistory(session: Session, topic: String, syncedThrough: Long, messages: List<ChatMessage>) {
+        val payload = JSONObject().put("history_synced_through", syncedThrough)
+            .put("messages", JSONArray(messages.map { message ->
+                JSONObject(message.raw).apply { if (message.kind == "runtime_plan") put("_after_sequence", message.afterSequence) }
+            })).toString()
+        val prefix = prefix(session)
+        val messagePrefix = prefix + "messages:"
+        val orderKey = prefix + "message-cache-order"
+        val existing = prefs.all.filterKeys { it.startsWith(messagePrefix) }
+        // Old installations have history entries without an ordering index.
+        val candidates = linkedSetOf(topic).apply {
+            addAll(prefs.getString(orderKey, "").orEmpty().lineSequence().filter(String::isNotEmpty))
+            addAll(existing.keys.map { it.removePrefix(messagePrefix) })
+        }
+        val encrypted = encrypt(payload)
+        val editor = prefs.edit()
+        var remaining = HistoryCacheBytes
+        val kept = mutableListOf<String>()
+        for (candidate in candidates) {
+            val name = messagePrefix + candidate
+            val value = (if (candidate == topic) encrypted else existing[name] as? String) ?: continue
+            if (kept.size < HistoryCacheTopics && value.length <= remaining) {
+                kept.add(candidate)
+                remaining -= value.length
+                if (candidate == topic) editor.putString(name, value)
+            } else editor.remove(name)
+        }
+        check(editor.putString(orderKey, kept.joinToString("\n")).commit()) { "无法保存本机会话缓存。" }
     }
 
     fun read(session: Session, name: String): String? {
@@ -161,7 +197,7 @@ class AccountStorage(context: Context) {
         for (key in prefs.all.keys) {
             if (!key.startsWith(prefix)) continue
             val name = key.removePrefix(prefix)
-            if (name == "workspace" || name.startsWith("messages:") ||
+            if (name == "workspace" || name == "message-cache-order" || name.startsWith("messages:") ||
                 (includeDrafts && (name.startsWith("draft:") || name.startsWith("module-draft:")))) {
                 editor.remove(key)
             }

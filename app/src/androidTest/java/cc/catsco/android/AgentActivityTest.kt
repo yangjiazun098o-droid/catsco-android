@@ -13,6 +13,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
 import androidx.test.runner.lifecycle.Stage
 import cc.catsco.android.data.MessageTurn
+import cc.catsco.android.data.MessageWorkStep
 import cc.catsco.android.data.presentMessages
 import cc.catsco.android.ui.*
 import cc.catsco.core.ChatMessage
@@ -62,12 +63,12 @@ class AgentActivityTest {
     }
 
     @Test fun onlyCurrentRunningTasksGetActivityFeedback() {
-        assertNull(agentActivityLabel(turn, false, false))
-        assertEquals("正在思考", agentActivityLabel(turn, true, false))
-        assertEquals("正在生成", agentActivityLabel(turn.copy(streaming = true), false, false))
-        assertEquals("正在停止", agentActivityLabel(turn, true, true))
+        assertNull(agentReplyStatus(turn, false, false))
+        assertEquals(AgentReplyStatus.Thinking, agentReplyStatus(turn, true, false))
+        assertEquals(AgentReplyStatus.Generating, agentReplyStatus(turn.copy(streaming = true), false, false))
+        assertEquals(AgentReplyStatus.Stopping, agentReplyStatus(turn, true, true))
         listOf("completed", "failed", "stopped", "paused", "waiting_for_input").forEach { status ->
-            assertNull(agentActivityLabel(turn.copy(executionState = status), true, false))
+            assertFalse(agentReplyStatus(turn.copy(executionState = status), true, false)?.loading == true)
         }
         val workspace = Workspace(conversations = listOf(Conversation("grp_1", "Task", active = true)))
         assertFalse(WorkspaceState(workspace = workspace).conversationRunning)
@@ -75,6 +76,13 @@ class AgentActivityTest {
         assertFalse(WorkspaceState(workspace = workspace, page = "chat/grp_2").conversationRunning)
         assertTrue(WorkspaceState(page = "chat/grp_2", stoppingTopic = "grp_2").conversationRunning)
         assertTrue(WorkspaceState(page = "chat/grp_2", messages = listOf(ChatMessage(0, "9", "Agent", "", streaming = true))).conversationRunning)
+    }
+
+    @Test fun executingWithStepsShowsOneStatusAlongsideTheDetails() {
+        val executing = turn.copy(executionState = "running", steps = listOf(MessageWorkStep("read", "tool", "读取文件")))
+        show { CatsCoTheme { MessageTurnContent(executing, false, "Agent", true, true, {}, {}) } }
+        compose.onAllNodesWithText("正在执行").assertCountEquals(1)
+        compose.onNodeWithText("执行详情").assertIsDisplayed()
     }
 
     @Test fun waitingAndPersistedReplyShareOnePresentationSlot() {
@@ -128,7 +136,7 @@ class AgentActivityTest {
         show {
             CatsCoTheme {
                 Column(Modifier.statusBarsPadding().padding(16.dp).width(340.dp)) {
-                    AgentMessageHeader("自迭代", "正在生成")
+                    AgentMessageHeader("自迭代", AgentReplyStatus.Generating)
                     AgentReplyBubble(loading) {
                         if (!loading) Text("完整回复", Modifier.fillMaxWidth().height(100.dp))
                     }
@@ -157,7 +165,7 @@ class AgentActivityTest {
         var running by mutableStateOf(true)
         show {
             CatsCoTheme {
-                ConversationTimeline("morph", conversationDisplayTurns(raw, running, "9", "Agent"), "1", false, false, {},
+                ConversationTimeline("morph", conversationDisplayTurns(raw, running, "9", "Agent"), false, false, {},
                     Modifier.statusBarsPadding().width(340.dp).height(480.dp)) { entry ->
                     MessageTurnContent(entry, !entry.assistant, "Agent", running && entry.assistant, false, {}, {}, {}, {})
                 }

@@ -27,6 +27,20 @@ data class ChatMessage(
     val key: String get() = when { kind == "runtime_plan" -> "plan:$senderId"; kind == "stream_delta" -> "stream:$senderId:$streamId"; else -> "message:$sequence" }
 }
 
+/** The settled list is shared across stream frames until an HTTP or WebSocket record changes it. */
+class LiveTimelineMessages internal constructor(
+    val settled: List<ChatMessage>,
+    val live: List<ChatMessage>,
+) : AbstractList<ChatMessage>() {
+    override val size get() = settled.size + live.size
+    override fun get(index: Int): ChatMessage = if (index < settled.size) settled[index] else live[index - settled.size]
+
+    override fun equals(other: Any?): Boolean =
+        if (other is LiveTimelineMessages && settled === other.settled) live == other.live else super.equals(other)
+
+    override fun hashCode(): Int = super.hashCode()
+}
+
 /** Merges HTTP history and socket echoes without replaying a finished stream. */
 class MessageTimeline {
     private val records = mutableMapOf<Long, ChatMessage>()
@@ -38,11 +52,10 @@ class MessageTimeline {
         get() {
             val retained = orderedRecords ?: records.values.sortedBy { it.sequence }.also { orderedRecords = it }
             if (streams.isEmpty() && plans.isEmpty()) return retained
-            return buildList(retained.size + streams.size + plans.size) {
-                addAll(retained)
+            return LiveTimelineMessages(retained, buildList(streams.size + plans.size) {
                 streams.values.forEach { add(it.snapshot()) }
                 addAll(plans.values)
-            }
+            })
         }
     var historySyncedThrough: Long = 0
         private set

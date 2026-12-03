@@ -1,10 +1,12 @@
 package cc.catsco.android.ui
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.LinearOutSlowInEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.interaction.DragInteraction
+import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.background
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -29,7 +31,6 @@ import kotlinx.coroutines.launch
 internal fun ConversationTimeline(
     topic: String,
     turns: List<MessageTurn>,
-    userId: String,
     loading: Boolean,
     hasMore: Boolean,
     onLoadOlder: () -> Unit,
@@ -47,6 +48,8 @@ internal fun ConversationTimeline(
         val list = rememberLazyListState()
         val topGap = 10.dp
         val topGapPx = with(LocalDensity.current) { topGap.roundToPx() }
+        val bottomMarkerPx = with(LocalDensity.current) { 1.dp.roundToPx() }
+        val smoothFollowLimit = with(LocalDensity.current) { 72.dp.roundToPx() }
         val usesOverlayHeader = topContentPadding > 0.dp
         val reportHeaderOverlap by rememberUpdatedState(onMessagesBehindHeader)
         if (onMessagesBehindHeader != null) {
@@ -63,7 +66,7 @@ internal fun ConversationTimeline(
         val nearOldest by remember {
             derivedStateOf { list.layoutInfo.visibleItemsInfo.isNotEmpty() && list.firstVisibleItemIndex <= 1 }
         }
-        val canLoadOlder by rememberUpdatedState(hasMore && !loading && !olderLoadFailed &&
+        val canLoadOlder by rememberUpdatedState(hasMore && !loading && !loadingOlder && !olderLoadFailed &&
             targetMessageId == 0L && turns.isNotEmpty())
         val loadOlder by rememberUpdatedState(onLoadOlder)
         var locatedTarget by rememberSaveable { mutableLongStateOf(0) }
@@ -120,16 +123,28 @@ internal fun ConversationTimeline(
             snapshotFlow { canLoadOlder && nearOldest && (!following || (!list.canScrollForward && !list.canScrollBackward)) }
                 .collect { shouldLoad -> if (shouldLoad) loadOlder() }
         }
-        LaunchedEffect(list) {
+        LaunchedEffect(list, bottomMarkerPx, smoothFollowLimit) {
             snapshotFlow {
                 val layout = list.layoutInfo
-                // The final item's size catches growth inside one long assistant turn.
                 listOf(following, layout.totalItemsCount, layout.viewportEndOffset,
-                    layout.visibleItemsInfo.lastOrNull()?.size, list.canScrollForward)
+                    layout.visibleItemsInfo.lastOrNull { it.index == layout.totalItemsCount - 2 }?.size,
+                    list.canScrollForward)
             }.collectLatest {
-                if (following && list.canScrollForward && list.layoutInfo.totalItemsCount > 0) {
-                    // Schedule the position for the next measure, including AndroidView resizing.
-                    list.requestScrollToItem(list.layoutInfo.totalItemsCount - 1)
+                if (following && !userScrolling && list.canScrollForward && list.layoutInfo.totalItemsCount > 0) {
+                    val layout = list.layoutInfo
+                    val bottomIndex = layout.totalItemsCount - 1
+                    val lastVisible = layout.visibleItemsInfo.lastOrNull()
+                    val end = when (lastVisible?.index) {
+                        bottomIndex -> lastVisible.offset + lastVisible.size
+                        bottomIndex - 1 -> lastVisible.offset + lastVisible.size + layout.mainAxisItemSpacing + bottomMarkerPx
+                        else -> null
+                    }
+                    val distance = end?.let { it + layout.afterContentPadding - layout.viewportEndOffset }
+                    if (distance != null && distance in 1..smoothFollowLimit) {
+                        list.animateScrollBy(distance.toFloat(), tween(90, easing = LinearOutSlowInEasing))
+                    } else {
+                        list.requestScrollToItem(bottomIndex)
+                    }
                 }
             }
         }

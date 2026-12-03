@@ -78,7 +78,7 @@ class SendResponsivenessTest {
     private val requests = CopyOnWriteArrayList<JSONObject>()
     private val storedFollowups = CopyOnWriteArrayList<JSONObject>()
     private var response: suspend (String, JSONObject) -> String = { _, _ -> throw IOException("Local test failure") }
-    private var historyResponse: ((Map<String, String>) -> String)? = null
+    private var historyResponse: (suspend (Map<String, String>) -> String)? = null
     private var conversationResponse: (suspend () -> List<Conversation>)? = null
 
     private fun show(home: Boolean = false, renderWorkspace: Boolean = false, runningConversation: Boolean = false,
@@ -390,6 +390,65 @@ class SendResponsivenessTest {
                 .filterIsInstance<MessageReviewActivity>().single()
             assertTrue(host.window.decorView.allViews.filterIsInstance<TextView>()
                 .any { it.isShown && it.text.toString() == "电脑端的第一条回复" })
+        }
+    }
+
+    @Test fun pendingBackgroundSyncLetsOlderMessagesLoadWithoutAVisibleLoadingReset() {
+        val latestStarted = CompletableDeferred<Unit>()
+        val releaseLatest = CompletableDeferred<Unit>()
+        val initial = JSONArray()
+        for (id in 26..50) initial.put(JSONObject().put("seq", id).put("from", "send-test").put("content", "历史消息 $id"))
+        var refresh = false
+        historyResponse = { query ->
+            if (query.getValue("before_id") == "50") {
+                """{"messages":[{"seq":20,"from":"usr9","content":"更早的回复"}],"next_before_id":0,"has_more":false}"""
+            } else if (refresh) {
+                latestStarted.complete(Unit)
+                releaseLatest.await()
+                """{"messages":[{"seq":50,"from":"send-test","content":"历史消息 50"},{"seq":51,"from":"usr9","content":"最新回复"}],"next_before_id":50,"has_more":true}"""
+            } else {
+                JSONObject().put("messages", initial).put("next_before_id", 50).put("has_more", true).toString()
+            }
+        }
+        show(runningConversation = true)
+        try {
+            compose.waitUntil(5_000) { model.state.value.hasMore && !model.state.value.loadingMessages }
+            compose.runOnIdle { refresh = true; model.loadMessages(quiet = true) }
+            compose.waitUntil(5_000) { latestStarted.isCompleted }
+            assertFalse(model.state.value.loadingMessages)
+            compose.runOnIdle { model.loadMessages(older = true) }
+            compose.waitUntil(5_000) { model.state.value.messages.any { it.sequence == 20L } && !model.state.value.loadingOlderMessages }
+            assertFalse(model.state.value.hasMore)
+            releaseLatest.complete(Unit)
+            compose.waitUntil(5_000) { model.state.value.messages.any { it.sequence == 51L } }
+            assertEquals(listOf(20L) + (26L..51L), model.state.value.messages.map { it.sequence })
+            assertFalse(model.state.value.hasMore)
+        } finally {
+            releaseLatest.complete(Unit)
+        }
+    }
+
+    @Test fun movingAConversationKeepsAnInFlightManualRefreshAndItsLocalProject() {
+        val started = CompletableDeferred<Unit>()
+        val server = CompletableDeferred<List<Conversation>>()
+        val moved = CompletableDeferred<Unit>()
+        conversationResponse = { started.complete(Unit); server.await() }
+        response = { path, _ -> if (path == "/api/projects/topic") "{}" else throw IOException("Unexpected request $path") }
+        val stale = Conversation("grp_700", "更新后的名称", task = true, agentId = "9")
+        show(runningConversation = true)
+        try {
+            compose.runOnIdle { model.refreshConversations(manual = true) }
+            compose.waitUntil(5_000) { started.isCompleted }
+            compose.runOnIdle { model.moveToProject("grp_700", "7") { moved.complete(Unit) } }
+            compose.waitUntil(5_000) { moved.isCompleted }
+            assertTrue(model.state.value.refreshingConversations)
+            server.complete(listOf(stale))
+            compose.waitUntil(5_000) { !model.state.value.refreshingConversations }
+            val task = model.state.value.workspace.conversations.single()
+            assertEquals("7", task.projectId)
+            assertEquals(stale.name, task.name)
+        } finally {
+            server.complete(listOf(stale))
         }
     }
 

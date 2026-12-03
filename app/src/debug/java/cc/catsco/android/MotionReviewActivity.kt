@@ -271,7 +271,7 @@ private fun HistoryMotion() {
         }
     }
     Box(Modifier.fillMaxSize()) {
-        ConversationTimeline("motion-history", messages, "1", loading, !older, { loading = true },
+        ConversationTimeline("motion-history", messages, loading, !older, { loading = true },
             Modifier.fillMaxSize().hazeSource(backdrop), topContentPadding = 48.dp, loadingOlder = loading,
             onMessagesBehindHeader = { overlap = it }) { SampleMessage(it) }
         Box(Modifier.fillMaxWidth().height(48.dp)) {

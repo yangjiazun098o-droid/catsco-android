@@ -109,8 +109,10 @@ fun MessageTurnContent(
         }
         return
     }
-    val activity = agentActivityLabel(turn, active, stopping)
-    val loadingReply = activity != null && activity != "正在停止" && turn.text.isEmpty()
+    val activity = agentReplyStatus(turn, active, stopping)
+    val loadingReply = activity?.loading == true && (active || turn.streaming) && turn.text.isEmpty()
+    val detailStatus = activity?.takeIf { turn.hasProcess && !it.spokenOnly }
+    val headerStatus = activity.takeUnless { detailStatus != null }
     val arrival = replyArrival?.takeIf {
         turn.assistant && !turn.streaming && !stopping && turn.executionState !in setOf("failed", "cancelled", "stopped")
     }
@@ -119,9 +121,9 @@ fun MessageTurnContent(
             android.os.SystemClock.elapsedRealtime() - it.receivedAt < 6_000 }
     }
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        if (senderName.isNotBlank() || activity != null) AgentMessageHeader(senderName.ifBlank { "Agent" }, activity)
+        if (senderName.isNotBlank() || headerStatus != null) AgentMessageHeader(senderName.ifBlank { "Agent" }, headerStatus)
         turn.progress.forEach { MessageReplyBody(listOf(it)) }
-        if (turn.hasProcess) MessageWorkingProcess(turn, active, overWallpaper)
+        if (turn.hasProcess) MessageWorkingProcess(turn, detailStatus, overWallpaper)
         turn.files.forEach { file -> MessageAttachment(file, filesEnabled, onPreview, onDownload, attachmentFailure) }
         if (turn.text.isNotEmpty() || loadingReply) {
             val streamedCharacters = if (turn.streaming) turn.text.sumOf { it.length } else 0
@@ -286,21 +288,8 @@ internal fun MessageQuotePreview(quote: MessageQuote, onClear: (() -> Unit)? = n
 }
 
 @Composable
-private fun MessageWorkingProcess(turn: MessageTurn, active: Boolean, overWallpaper: Boolean) {
+private fun MessageWorkingProcess(turn: MessageTurn, status: AgentReplyStatus?, overWallpaper: Boolean) {
     var expanded by rememberSaveable(turn.key) { mutableStateOf(false) }
-    val running = if (turn.executionState.isNotBlank()) turn.executionState == "running" else active || turn.streaming
-    val label = when (turn.executionState) {
-        "failed" -> "执行失败"
-        "cancelled", "stopped" -> "已停止"
-        "waiting_for_input" -> "等待输入"
-        "paused" -> "已暂停"
-        "queued", "waiting" -> "等待执行"
-        "disconnected" -> "连接已断开"
-        "stopping" -> "正在停止"
-        "stop-requested" -> "等待停止确认"
-        "completed", "replied" -> "已完成"
-        else -> if (running) "正在执行" else ""
-    }
     val hasDetails = turn.steps.isNotEmpty()
     val (count, failures) = remember(turn.steps, turn.plan) {
         val actionCount = turn.steps.count { it.kind != "thinking" }
@@ -315,9 +304,9 @@ private fun MessageWorkingProcess(turn: MessageTurn, active: Boolean, overWallpa
     val summaryColor = if (overWallpaper) lerp(colors.onSurface, colors.onSurfaceVariant, .55f)
         else colors.onSurfaceVariant
     val wallpaperSurface = colors.surface.copy(alpha = .9f)
-    val showStatus = label.isNotBlank() && !(hasDetails && label == "已完成")
+    val visibleStatus = status?.takeUnless { hasDetails && it == AgentReplyStatus.Completed }
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        if (showStatus || hasDetails) {
+        if (visibleStatus != null || hasDetails) {
             val toggle = if (hasDetails) Modifier.catsCoDisclosureClickable(
                 expanded = expanded,
                 onClickLabel = if (expanded) "收起执行详情" else "展开执行详情",
@@ -334,8 +323,8 @@ private fun MessageWorkingProcess(turn: MessageTurn, active: Boolean, overWallpa
                 verticalArrangement = Arrangement.Center,
                 itemVerticalAlignment = Alignment.CenterVertically,
             ) {
-                if (showStatus) {
-                    Text(label, fontSize = 13.sp, color = if (label == "执行失败") MaterialTheme.colorScheme.error else summaryColor)
+                if (visibleStatus != null) {
+                    Text(visibleStatus.label, fontSize = 13.sp, color = if (visibleStatus == AgentReplyStatus.Failed) MaterialTheme.colorScheme.error else summaryColor)
                 }
                 if (hasDetails) {
                     Text("执行详情", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = summaryColor)

@@ -54,7 +54,7 @@ class ConversationScrollTest {
                 CatsCoTheme {
                     Surface(Modifier.fillMaxSize().statusBarsPadding()) {
                         Box(Modifier.fillMaxSize()) {
-                            ConversationTimeline(topic, turns, "1", loading, hasMore, {
+                            ConversationTimeline(topic, turns, loading, hasMore, {
                                 olderRequests++
                                 loading = true
                                 loadingOlder = true
@@ -130,6 +130,8 @@ class ConversationScrollTest {
         openTimeline()
         compose.onNodeWithText("消息 24 结束").assertIsDisplayed()
         compose.runOnIdle { turns = turns + turn(25, "1") + turn(26, "9", 35) }
+        compose.onNodeWithText("消息 26 结束").assertIsDisplayed()
+        compose.runOnIdle { turns = turns.dropLast(1) + turn(26, "9", 36) }
         compose.onNodeWithText("消息 26 结束").assertIsDisplayed()
         compose.runOnIdle { turns = turns.dropLast(1) + turn(26, "9", 70) }
         compose.onNodeWithText("消息 26 结束").assertIsDisplayed()

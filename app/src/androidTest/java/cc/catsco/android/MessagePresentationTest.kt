@@ -25,6 +25,30 @@ class MessagePresentationTest {
     private fun message(raw: String) = chatMessage(JSONObject(raw))
     private fun project(vararg raw: String) = presentMessages(raw.map(::message), "1", setOf("9", "10"))
 
+    @Test fun appendingPlainStreamTextUpdatesOnlyItsTurnUntilTheMessageShapeChanges() {
+        val timeline = MessageTimeline()
+        timeline.receive(message("""{"seq":1,"from":"usr1","content":"问题"}"""))
+        timeline.receive(message("""{"seq":2,"from":"usr9","content":"开头","metadata":{"turn_id":"run"}}"""))
+        fun append(text: String, role: String = "") = timeline.receive(message(
+            """{"from":"usr9","type":"stream_delta","content":"$text","metadata":{"stream_id":"s","turn_id":"run","presentation_role":"$role"}}""",
+        ))
+        val cache = MessagePresentationCache()
+        fun render() = projectMessages(timeline.messages, "1", setOf("9"), emptyMap(), emptySet(), cache)
+        append("第一段")
+        val first = render()
+        val entry = cache.liveReply
+        assertNotNull(entry)
+        append("，第二段")
+        val updated = render()
+        assertSame(entry, cache.liveReply)
+        assertSame(first.first(), updated.first())
+        assertEquals(listOf("开头", "第一段，第二段"), updated.last().text)
+        assertEquals(presentMessages(timeline.messages, "1", setOf("9")), updated)
+        append("变成过程记录", "process")
+        assertEquals(presentMessages(timeline.messages, "1", setOf("9")), render())
+        assertNull(cache.liveReply)
+    }
+
     @Test fun realTimeFramesAppendStructuredTextAndReplaceItWithTheFinalMessage() {
         val timeline = MessageTimeline()
         timeline.receive(message("""{"topic":"grp_30","from":"usr91","type":"stream_delta","role":"assistant","content":{"type":"text","text":"第一段"},"metadata":{"stream_id":"s","run_id":"run"}}"""))

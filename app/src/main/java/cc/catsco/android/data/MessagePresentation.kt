@@ -2,6 +2,7 @@ package cc.catsco.android.data
 
 import cc.catsco.core.Attachment
 import cc.catsco.core.ChatMessage
+import cc.catsco.core.LiveTimelineMessages
 import cc.catsco.core.MessageQuote
 import org.json.JSONArray
 import org.json.JSONObject
@@ -67,6 +68,8 @@ internal class MessageFields(val raw: JSONObject) {
     val metadata = jsonObject(raw.opt("metadata"))
     val topic = raw.first("topic_id", "topic")
     val replyTo = raw.optLong("reply_to")
+    val executionState = metadata.first("execution_state", "executionState")
+        .ifBlank { raw.first("_execution_state", "execution_state") }
     val createdAt by lazy(LazyThreadSafetyMode.NONE) {
         raw.optString("created_at").takeIf(String::isNotBlank)?.let {
             runCatching { Instant.parse(it).epochSecond }.getOrNull()
@@ -112,10 +115,45 @@ private fun messageBlocks(message: ChatMessage, fields: MessageFields): List<JSO
 internal class MessagePresentationCache {
     internal val records = IdentityHashMap<ChatMessage, Pair<MessageFields, List<JSONObject>>>()
     internal var groups = emptyMap<String, CachedMessageTurn>()
+    internal var liveReply: LiveReplyProjection? = null
 }
 
 internal data class CachedMessageTurn(val messages: List<ChatMessage>, val assistant: Boolean,
     val quote: MessageQuote?, val followup: Boolean, val turn: MessageTurn)
+
+internal class LiveReplyProjection(
+    private val timeline: LiveTimelineMessages,
+    private val source: ChatMessage,
+    private val fields: MessageFields,
+    private val turns: List<MessageTurn>,
+    private val turnIndex: Int,
+    private val currentUser: String,
+    private val senderNames: Map<String, String>,
+    private val agentIds: Set<String>,
+    private val followups: Set<Long>,
+) {
+    fun update(messages: List<ChatMessage>, user: String, names: Map<String, String>, agents: Set<String>, followupIds: Set<Long>): List<MessageTurn>? {
+        if (messages !is LiveTimelineMessages || timeline.settled !== messages.settled ||
+            timeline.live.size != messages.live.size || currentUser != user || senderNames != names || agentIds != agents || followups != followupIds) return null
+        if ((1 until timeline.live.size).any { timeline.live[it] !== messages.live[it] }) return null
+        val next = messages.live.first()
+        if (next.copy(text = source.text, raw = source.raw) != source) return null
+        val nextFields = MessageFields(jsonObject(next.raw))
+        if (fields.topic != nextFields.topic || fields.replyTo != nextFields.replyTo || fields.createdAt != nextFields.createdAt ||
+            fields.executionState != nextFields.executionState || !next.isPlainStreamText(nextFields)) return null
+        val turn = turns[turnIndex]
+        val updated = turn.copy(text = turn.text.dropLast(1) + next.text)
+        return object : AbstractList<MessageTurn>() {
+            override val size = turns.size
+            override fun get(index: Int) = if (index == turnIndex) updated else turns[index]
+        }
+    }
+}
+
+private fun ChatMessage.isPlainStreamText(fields: MessageFields): Boolean =
+    kind == "stream_delta" && streaming && sequence == 0L && blocks.isEmpty() && attachments.isEmpty() && text.isNotBlank() &&
+        presentationRole != "process" && fields.metadata.optString("presentation_role") != "process" &&
+        !text.trimStart().startsWith("AI文本:") && fields.metadata.objects("attachments").isEmpty()
 
 /** Display projection of the desktop message grouping. Raw history stays intact. */
 fun presentMessages(messages: List<ChatMessage>, currentUser: String, agentIds: Set<String>,
@@ -125,6 +163,8 @@ fun presentMessages(messages: List<ChatMessage>, currentUser: String, agentIds: 
 
 internal fun projectMessages(messages: List<ChatMessage>, currentUser: String, agentIds: Set<String>,
     senderNames: Map<String, String>, localFollowups: Set<Long>, cache: MessagePresentationCache): List<MessageTurn> {
+    cache.liveReply?.update(messages, currentUser, senderNames, agentIds, localFollowups)?.let { return it }
+    cache.liveReply = null
     val fields = IdentityHashMap<ChatMessage, MessageFields>(messages.size)
     val followupMessageIds = localFollowups.toMutableSet()
     val quotedMessages = HashMap<Long, ChatMessage>()
@@ -226,10 +266,7 @@ internal fun projectMessages(messages: List<ChatMessage>, currentUser: String, a
         }
         val trace = workingTrace(working)
         val state = group.asReversed().firstNotNullOfOrNull { message ->
-            val decoded = fields.getValue(message)
-            decoded.metadata.first("execution_state", "executionState")
-                .ifBlank { decoded.raw.first("_execution_state", "execution_state") }
-                .takeIf(String::isNotBlank)
+            fields.getValue(message).executionState.takeIf(String::isNotBlank)
         }.orEmpty()
         MessageTurn(
             group.first().key, last.senderId, group.lastOrNull { it.senderName.isNotBlank() }?.senderName.orEmpty(), isAssistant,
@@ -244,6 +281,19 @@ internal fun projectMessages(messages: List<ChatMessage>, currentUser: String, a
         ).also { nextGroups[first.key] = CachedMessageTurn(group, isAssistant, quote, followup, it) }
     }
     cache.groups = nextGroups
+    if (messages is LiveTimelineMessages) {
+        val stream = messages.live.first()
+        val streamFields = fields.getValue(stream)
+        if (stream.isPlainStreamText(streamFields) && messages.live.drop(1).all { it.kind == "runtime_plan" }) {
+            val index = groups.indexOfLast { group -> group.any { it === stream } }
+            if (index >= 0 && turns[index].assistant && turns[index].text.lastOrNull() == stream.text &&
+                groups[index].dropWhile { it !== stream }.drop(1).none { message ->
+                    blocks[message.key].orEmpty().any { it.optString("type") == "text" }
+                }) {
+                cache.liveReply = LiveReplyProjection(messages, stream, streamFields, turns, index, currentUser, senderNames, agentIds, localFollowups)
+            }
+        }
+    }
     return turns
 }
 

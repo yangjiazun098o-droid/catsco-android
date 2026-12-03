@@ -46,6 +46,7 @@ private const val AccountPageCacheMillis = 60_000L
 private const val RecentHistoryLimit = 8
 private const val RecentHistoryCharLimit = 256 * 1024
 private data class RecentHistory(val messages: List<ChatMessage>, val syncedThrough: Long)
+private class PendingHistoryWrite(val topic: String, var snapshot: RecentHistory)
 private data class CachedAccountPage(val resource: ResourceState, val loadedAt: Long)
 private data class TaskStop(val topic: String, val agentId: String, val runId: String)
 
@@ -53,6 +54,7 @@ private data class AccountCacheWrite(
     val session: Session,
     val write: AccountStorage.() -> Unit,
     val completion: CompletableDeferred<Unit>? = null,
+    val history: PendingHistoryWrite? = null,
 )
 
 data class PendingSend(val page: String, val draft: ComposerDraft, val clientId: String = "")
@@ -178,6 +180,7 @@ class WorkspaceViewModel internal constructor(application: Application, private 
     private var restoringSavedAccount = false
     private var screenJob: Job? = null
     private var historyJob: Job? = null
+    private var olderHistoryJob: Job? = null
     private var refreshJob: Job? = null
     private var refreshingConversationsOnly = false
     private var projectsJob: Job? = null
@@ -196,6 +199,7 @@ class WorkspaceViewModel internal constructor(application: Application, private 
     private val libraryResources = mutableMapOf<String, ResourceState>()
     private val accountPages = mutableMapOf<String, CachedAccountPage>()
     private val recentHistory = LinkedHashMap<String, RecentHistory>(RecentHistoryLimit, .75f, true)
+    private val pendingHistoryWrites = mutableMapOf<String, PendingHistoryWrite>()
     private var commercialBeforeRedeem: ResourceState? = null
     private val accountCacheWrites = Channel<AccountCacheWrite>(Channel.UNLIMITED)
     private var active = true
@@ -217,10 +221,14 @@ class WorkspaceViewModel internal constructor(application: Application, private 
 
     init {
         viewModelScope.launch {
-            for ((session, write, completion) in accountCacheWrites) {
+            for ((session, write, completion, history) in accountCacheWrites) {
+                val snapshot = history?.snapshot
+                if (history != null) pendingHistoryWrites.remove(history.topic, history)
                 try {
                     withContext(Dispatchers.IO) {
-                        storage.write()
+                        if (history != null && snapshot != null) {
+                            storage.saveHistory(session, history.topic, snapshot.syncedThrough, snapshot.messages)
+                        } else storage.write()
                     }
                     completion?.complete(Unit)
                 } catch (canceled: CancellationException) {
@@ -436,11 +444,12 @@ class WorkspaceViewModel internal constructor(application: Application, private 
         libraryResources.clear()
         accountPages.clear()
         recentHistory.clear()
+        pendingHistoryWrites.clear()
         commercialBeforeRedeem = null
         employeeSelectionExplicit = false
         restoreTaskEmployeeAfterConversation = false
         lastTaskEmployeeId = ""
-        listOf(screenJob, historyJob, refreshJob, projectsJob, sendJob, uploadJob, metadataJob, agentSettingsJob, draftSaveJob, pollingJob).forEach { it?.cancel() }
+        listOf(screenJob, historyJob, olderHistoryJob, refreshJob, projectsJob, sendJob, uploadJob, metadataJob, agentSettingsJob, draftSaveJob, pollingJob).forEach { it?.cancel() }
         if (!keepAuthentication) {
             val previous = authJob
             authJob = null
@@ -701,7 +710,7 @@ class WorkspaceViewModel internal constructor(application: Application, private 
 
     private fun openPage(page: String, modelPickerRequested: Boolean = false, reuseLibraryResource: Boolean = false,
         confirmedMessage: ChatMessage? = null, restoredResource: ResourceState? = null) {
-        screenJob?.cancel(); historyJob?.cancel()
+        screenJob?.cancel(); historyJob?.cancel(); olderHistoryJob?.cancel()
         if (mutable.value.page != page) discardVoiceInput()
         if (page.startsWith("chat/")) restoreTaskEmployeeAfterConversation = true
         val restoreTaskEmployee = page == "home" && restoreTaskEmployeeAfterConversation
@@ -773,7 +782,7 @@ class WorkspaceViewModel internal constructor(application: Application, private 
         refreshingConversationsOnly = conversationsOnly
         refreshJob = viewModelScope.launch(start = CoroutineStart.LAZY) {
             try {
-                val runStatusesAtRequest = mutable.value.workspace.conversations.associate { it.id to it.runStatus }
+                val conversationsAtRequest = mutable.value.workspace.conversations.associateBy { it.id }
                 val receivedWorkspace = if (conversationsOnly) {
                     val conversations = repository.conversations(session)
                     mutable.value.workspace.copy(conversations = conversations)
@@ -785,13 +794,17 @@ class WorkspaceViewModel internal constructor(application: Application, private 
                 ensureActive()
                 if (epoch != generation) return@launch
                 val currentConversations = mutable.value.workspace.conversations.associateBy { it.id }
-                val workspace = receivedWorkspace.copy(conversations = receivedWorkspace.conversations.map { incoming ->
-                    val current = currentConversations[incoming.id]?.runStatus
-                    val older = incoming.runStatus?.let { current != null && current.updatedAt > it.updatedAt }
-                        ?: (current != runStatusesAtRequest[incoming.id])
-                    if (current != null && older) {
-                        incoming.copy(active = current.isRunning, runStatus = current)
-                    } else incoming
+                val receivedIds = receivedWorkspace.conversations.mapTo(hashSetOf()) { it.id }
+                val locallyAdded = currentConversations.values.filter { it.id !in conversationsAtRequest && it.id !in receivedIds }
+                val workspace = receivedWorkspace.copy(conversations = locallyAdded + receivedWorkspace.conversations.map { incoming ->
+                    val current = currentConversations[incoming.id] ?: return@map incoming
+                    val before = conversationsAtRequest[incoming.id]
+                    val run = current.runStatus
+                    val older = incoming.runStatus?.let { run != null && run.updatedAt > it.updatedAt } ?: (run != before?.runStatus)
+                    val project = if (before != null && current.projectId != before.projectId) current.projectId else incoming.projectId
+                    if (run != null && older) incoming.copy(active = run.isRunning, runStatus = run, projectId = project)
+                    else if (project != incoming.projectId) incoming.copy(projectId = project)
+                    else incoming
                 })
                 val workspaceChanged = workspace.conversations != mutable.value.workspace.conversations ||
                     workspace.employees != mutable.value.workspace.employees
@@ -808,7 +821,7 @@ class WorkspaceViewModel internal constructor(application: Application, private 
                 }
                 if (!mutable.value.preview) {
                     workspace.conversations.mapNotNull { it.runStatus }.sortedBy { it.updatedAt }.forEach(::receiveRunStatus)
-                    syncTaskOutcomes(session, manual)
+                    syncTaskOutcomes(session, manual || mutable.value.refreshingConversations)
                 }
                 if (!conversationsOnly || workspaceChanged) {
                     TaskWidgetProvider.update(getApplication(), workspace.conversations, syncedAt = mutable.value.lastSyncedAt)
@@ -851,6 +864,7 @@ class WorkspaceViewModel internal constructor(application: Application, private 
         openConversation(topic, result.first("topic_name").ifBlank { "对话" })
         if (target <= 0 || mutable.value.page != "chat/$topic") return
         historyJob?.cancel()
+        olderHistoryJob?.cancel()
         timeline = MessageTimeline()
         mutable.update { it.copy(messageTarget = target, messages = emptyList(), hasMore = false, beforeId = 0, replyArrival = null) }
         loadSearchContext()
@@ -886,8 +900,10 @@ class WorkspaceViewModel internal constructor(application: Application, private 
 
     fun showLatestMessages() {
         historyJob?.cancel()
+        olderHistoryJob?.cancel()
         timeline = MessageTimeline()
-        mutable.update { it.copy(messageTarget = 0, messages = emptyList(), beforeId = 0, hasMore = false, error = null, replyArrival = null) }
+        mutable.update { it.copy(messageTarget = 0, messages = emptyList(), beforeId = 0, hasMore = false,
+            loadingOlderMessages = false, olderMessagesFailed = false, error = null, replyArrival = null) }
         loadMessages()
     }
     fun draft(text: String) {
@@ -1183,21 +1199,30 @@ class WorkspaceViewModel internal constructor(application: Application, private 
         if (recentHistory.size > RecentHistoryLimit) recentHistory.remove(recentHistory.keys.first())
     }
 
+    private fun saveRecentHistory(session: Session, topic: String, snapshot: RecentHistory) {
+        rememberHistory(topic, snapshot)
+        val pending = pendingHistoryWrites[topic]
+        if (pending != null) {
+            pending.snapshot = snapshot
+        } else {
+            val write = PendingHistoryWrite(topic, snapshot)
+            pendingHistoryWrites[topic] = write
+            accountCacheWrites.trySend(AccountCacheWrite(session, {}, history = write)).getOrThrow()
+        }
+    }
+
     fun loadMessages(older: Boolean = false, quiet: Boolean = false, restoreCache: Boolean = false) {
         val state = mutable.value
         val session = state.session ?: return
         if (!state.page.startsWith("chat/") || state.preview || state.messageTarget > 0 ||
             (older && (!state.hasMore || state.beforeId <= 0))) return
-        if (historyJob?.isActive == true) return
+        if ((if (older) olderHistoryJob else historyJob)?.isActive == true) return
         val topic = state.page.removePrefix("chat/")
         val epoch = generation
         val requestedTimeline = timeline
-        mutable.update { it.copy(
-            loadingMessages = !quiet || state.hasMore,
-            loadingOlderMessages = older,
-            olderMessagesFailed = !older && it.olderMessagesFailed,
-        ) }
-        historyJob = viewModelScope.launch(start = CoroutineStart.LAZY) {
+        if (older) mutable.update { it.copy(loadingOlderMessages = true, olderMessagesFailed = false) }
+        else if (!quiet) mutable.update { it.copy(loadingMessages = true) }
+        val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
             try {
                 if (restoreCache) {
                     val cached = recentHistory[topic] ?: withContext(Dispatchers.IO) {
@@ -1248,29 +1273,23 @@ class WorkspaceViewModel internal constructor(application: Application, private 
                     val revealAfter = if (active && quiet && !older && !restoreCache &&
                         (syncedThrough > 0 || topic in current.awaitingReplyAfter)) current.latestMessageSequence() else null
                     current.withTimeline(topic, merged, revealAfter).copy(
-                        beforeId = if (older || current.beforeId == 0L) page.beforeId else current.beforeId,
+                        beforeId = if (older || current.beforeId == 0L) page.beforeId.takeIf { it > 0 } ?: current.beforeId else current.beforeId,
                         hasMore = if (older || current.beforeId == 0L) hasOlderPage else current.hasMore)
                 }
                 if (messagesChanged || completedThrough != syncedThrough) {
                     val messages = merged.filter { it.sequence in 1L..completedThrough || it.kind == "runtime_plan" }.takeLast(100)
                     val snapshot = RecentHistory(messages, completedThrough)
-                    if (snapshot != recentHistory[topic]) {
-                        rememberHistory(topic, snapshot)
-                        accountCacheWrites.send(AccountCacheWrite(session, {
-                            write(session, "messages:$topic", JSONObject().put("history_synced_through", completedThrough)
-                                .put("messages", JSONArray(messages.map { message ->
-                                    JSONObject(message.raw).apply { if (message.kind == "runtime_plan") put("_after_sequence", message.afterSequence) }
-                                })).toString())
-                        }))
-                    }
+                    if (snapshot != recentHistory[topic]) saveRecentHistory(session, topic, snapshot)
                 }
                 if (active && mutable.value.page == "chat/$topic") channel.read(topic, completedThrough)
             } catch (error: CancellationException) { throw error }
             catch (error: Exception) {
-                if (epoch == generation && timelineTopic == topic) {
+                if (epoch == generation && timelineTopic == topic && timeline === requestedTimeline) {
                     if (error is ApiFailure && error.status == 403) {
+                        if (older) historyJob?.cancel() else olderHistoryJob?.cancel()
                         timeline = MessageTimeline()
                         recentHistory.remove(topic)
+                        pendingHistoryWrites.remove(topic)
                         accountCacheWrites.trySend(AccountCacheWrite(session, { removeHistory(session, topic) }))
                         mutable.update { it.copy(messages = emptyList(), hasMore = false, beforeId = 0) }
                     }
@@ -1282,12 +1301,14 @@ class WorkspaceViewModel internal constructor(application: Application, private 
                 }
             }
             finally {
-                if (epoch == generation && historyJob === coroutineContext[Job]) {
-                    mutable.update { it.copy(loadingMessages = false, loadingOlderMessages = false) }
+                if (epoch == generation) {
+                    if (older && olderHistoryJob === coroutineContext[Job]) mutable.update { it.copy(loadingOlderMessages = false) }
+                    if (!older && historyJob === coroutineContext[Job]) mutable.update { it.copy(loadingMessages = false) }
                 }
             }
         }
-        historyJob?.start()
+        if (older) olderHistoryJob = job else historyJob = job
+        job.start()
     }
 
     private fun receive(event: JSONObject) {
@@ -1678,9 +1699,7 @@ class WorkspaceViewModel internal constructor(application: Application, private 
 
     private fun updateProjects(session: Session, change: (WorkspaceState) -> WorkspaceState) {
         projectsJob?.cancel()
-        refreshJob?.cancel()
-        refreshJob = null
-        mutable.update { change(it).copy(projectsLoading = false, refreshingConversations = false) }
+        mutable.update { change(it).copy(projectsLoading = false) }
         val updated = mutable.value.workspace
         accountCacheWrites.trySend(AccountCacheWrite(session, { saveWorkspace(session, updated) }))
     }
@@ -1692,8 +1711,6 @@ class WorkspaceViewModel internal constructor(application: Application, private 
             request(session, "/api/projects/topic", method = "POST",
                 body = JSONObject().put("topic_id", topic).put("project_id", projectId.toLong()))
         }
-        refreshJob?.cancel()
-        refreshJob = null
         mutable.update { current ->
             current.copy(workspace = current.workspace.copy(conversations = current.workspace.conversations.map {
                 if (it.id == topic) it.copy(projectId = projectId) else it
@@ -1703,7 +1720,7 @@ class WorkspaceViewModel internal constructor(application: Application, private 
 
     fun moveToProject(topic: String, projectId: String, onSuccess: () -> Unit) = action { session ->
         assignProject(session, topic, projectId)
-        refresh()
+        refreshConversations()
         onSuccess()
     }
 
@@ -2204,6 +2221,7 @@ class WorkspaceViewModel internal constructor(application: Application, private 
 
     fun clearOfflineData(includeDrafts: Boolean) = action { session ->
         historyJob?.cancel()
+        olderHistoryJob?.cancel()
         refreshJob?.cancel()
         if (includeDrafts) {
             draftSaveJob?.cancel()
@@ -2212,6 +2230,7 @@ class WorkspaceViewModel internal constructor(application: Application, private 
         libraryResources.clear()
         accountPages.clear()
         recentHistory.clear()
+        pendingHistoryWrites.clear()
         val cleared = CompletableDeferred<Unit>()
         accountCacheWrites.send(AccountCacheWrite(session, { clearOfflineData(session, includeDrafts) }, cleared))
         cleared.await()

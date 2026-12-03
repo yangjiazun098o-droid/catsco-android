@@ -213,7 +213,7 @@ fun ConversationScreen(state: WorkspaceState, model: WorkspaceViewModel, modifie
                 Text(state.connection, Modifier.padding(horizontal = 16.dp, vertical = 4.dp), fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             ConversationTimeline(
-                topic, presentedTurns, userId, state.loadingMessages || (turns.isEmpty() && state.messages.isNotEmpty()), state.hasMore,
+                topic, presentedTurns, state.loadingMessages || (turns.isEmpty() && state.messages.isNotEmpty()), state.hasMore,
                 onLoadOlder = { model.loadMessages(older = true) },
                 modifier = Modifier.weight(1f),
                 emptyText = if (state.preview) "调试预览不读取真实消息，请使用账号登录。" else "还没有消息，输入内容开始任务。",
