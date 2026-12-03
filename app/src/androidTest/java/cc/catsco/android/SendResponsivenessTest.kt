@@ -19,11 +19,13 @@ import androidx.compose.ui.unit.dp
 import androidx.core.view.allViews
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
+import androidx.lifecycle.ViewModel
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
 import androidx.test.runner.lifecycle.Stage
 import cc.catsco.android.data.AccountStorage
 import cc.catsco.android.data.ApiFailure
+import cc.catsco.android.data.HttpWorkspaceRepository
 import cc.catsco.android.data.VoiceCapture
 import cc.catsco.android.data.VoiceDestination
 import cc.catsco.android.ui.CatsCoApp
@@ -38,6 +40,16 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import okhttp3.OkHttpClient
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import okhttp3.mockwebserver.Dispatcher
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
+import okhttp3.tls.HandshakeCertificates
+import okhttp3.tls.HeldCertificate
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.After
@@ -48,15 +60,16 @@ import java.io.FileInputStream
 import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
-/** Uses separate preferences and an in-process repository. No account credentials or network writes. */
+/** Uses separate preferences and local fixtures. */
 class SendResponsivenessTest {
     @get:Rule val compose = createEmptyComposeRule()
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
     private val application = DraftApplication(instrumentation.targetContext)
-    private val session = Session(ServerAddress.parse("https://example.invalid"), "", "send-test", "Test")
+    private var session = Session(ServerAddress.parse("https://example.invalid"), "", "send-test", "Test")
     private val storage = AccountStorage(application)
     private val store = ViewModelStore()
     private lateinit var model: WorkspaceViewModel
@@ -67,13 +80,18 @@ class SendResponsivenessTest {
     private var conversationResponse: (suspend () -> List<Conversation>)? = null
 
     private fun show(home: Boolean = false, renderWorkspace: Boolean = false, runningConversation: Boolean = false,
-        connected: Boolean = false) {
+        connected: Boolean = false, liveRepository: HttpWorkspaceRepository? = null) {
         instrumentation.uiAutomation.executeShellCommand(
             "am start -W -n cc.catsco.android.debug/cc.catsco.android.MessageReviewActivity",
         ).use { descriptor -> FileInputStream(descriptor.fileDescriptor).use { it.readBytes() } }
         instrumentation.waitForIdleSync()
         instrumentation.runOnMainSync {
-            model = ViewModelProvider(store, ViewModelProvider.AndroidViewModelFactory(application))[WorkspaceViewModel::class.java]
+            val factory = if (liveRepository == null) ViewModelProvider.AndroidViewModelFactory(application)
+            else object : ViewModelProvider.Factory {
+                @Suppress("UNCHECKED_CAST")
+                override fun <T : ViewModel> create(modelClass: Class<T>): T = WorkspaceViewModel(application, liveRepository) as T
+            }
+            model = ViewModelProvider(store, factory)[WorkspaceViewModel::class.java]
             model.foreground(false)
             val repository = object : WorkspaceRepository {
                 override suspend fun login(server: ServerAddress, account: String, password: String) = session
@@ -133,6 +151,66 @@ class SendResponsivenessTest {
     @After fun close() {
         application.commitGate?.countDown()
         instrumentation.runOnMainSync { store.clear() }
+    }
+
+    @Test fun aLiveSocketShowsReplyFragmentsBeforeTheFinalMarkdownMessage() {
+        val certificate = HeldCertificate.Builder().commonName("localhost")
+            .addSubjectAlternativeName("localhost").addSubjectAlternativeName("127.0.0.1").build()
+        val serverTls = HandshakeCertificates.Builder().heldCertificate(certificate).build()
+        val clientTls = HandshakeCertificates.Builder().addTrustedCertificate(certificate.certificate).build()
+        val socket = CompletableFuture<WebSocket>()
+        val websocketRequest = CompletableFuture<RecordedRequest>()
+        MockWebServer().use { server ->
+            server.useHttps(serverTls.sslSocketFactory(), false)
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    if (request.path != "/v0/channels") return MockResponse().setResponseCode(404)
+                    websocketRequest.complete(request)
+                    return MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
+                        override fun onOpen(webSocket: WebSocket, response: Response) { socket.complete(webSocket) }
+                    })
+                }
+            }
+            server.start()
+            session = session.copy(server = ServerAddress.parse(server.url("/").toString()), token = "local-stream-test")
+            val client = OkHttpClient.Builder().sslSocketFactory(clientTls.sslSocketFactory(), clientTls.trustManager).build()
+            show(runningConversation = true, liveRepository = HttpWorkspaceRepository(client))
+
+            compose.runOnIdle { model.foreground(true) }
+            try {
+                val connected = socket.get(10, TimeUnit.SECONDS)
+                val request = websocketRequest.get(10, TimeUnit.SECONDS)
+                assertEquals("Bearer local-stream-test", request.getHeader("Authorization"))
+                assertEquals("/v0/channels", request.path)
+                fun send(text: String, sequence: Int = 0) {
+                    val data = JSONObject().put("topic", "grp_700").put("from", "usr9")
+                        .put("type", if (sequence == 0) "stream_delta" else "text").put("seq", sequence)
+                        .put("role", "assistant").put("content", text)
+                        .put("metadata", JSONObject().put("stream_id", "live-reply").put("run_id", "live-run"))
+                    assertTrue(connected.send(JSONObject().put("data", data).toString()))
+                }
+                fun waitForText(text: String) = compose.waitUntil(5_000) {
+                    compose.runOnIdle {
+                        val activity = ActivityLifecycleMonitorRegistry.getInstance().getActivitiesInStage(Stage.RESUMED)
+                            .filterIsInstance<MessageReviewActivity>().single()
+                        activity.window.decorView.allViews.filterIsInstance<TextView>()
+                            .count { it.isShown && it.text.toString() == text } == 1
+                    }
+                }
+                send(" ")
+                send("第一段")
+                waitForText("第一段")
+                assertTrue(model.state.value.messages.any { it.streaming && it.streamId == "live-reply" })
+                send("，第二段")
+                waitForText("第一段，第二段")
+                assertTrue(model.state.value.messages.any { it.streaming && it.streamId == "live-reply" })
+                send("**第一段，第二段。**", sequence = 3)
+                waitForText("第一段，第二段。")
+                assertFalse(model.state.value.messages.any { it.streaming })
+            } finally {
+                compose.runOnIdle { model.foreground(false) }
+            }
+        }
     }
 
     @Test fun reconnectBackfillsTheDesktopReplyAndFollowupBetweenHistoryPages() {

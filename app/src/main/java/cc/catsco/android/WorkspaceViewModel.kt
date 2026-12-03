@@ -45,6 +45,7 @@ private val cachedAccountPages = setOf("commercial", "commercial-plans", "commer
 private const val AccountPageCacheMillis = 60_000L
 private const val RecentHistoryLimit = 8
 private const val RecentHistoryCharLimit = 256 * 1024
+private const val StreamReplyFrameMillis = 48L
 private data class RecentHistory(val messages: List<ChatMessage>, val syncedThrough: Long)
 private data class CachedAccountPage(val resource: ResourceState, val loadedAt: Long)
 private data class TaskStop(val topic: String, val agentId: String, val runId: String)
@@ -1318,7 +1319,7 @@ class WorkspaceViewModel internal constructor(application: Application, private 
         if (message != null && showingLive) {
             timeline.receive(message)
             val repeatedDelta = (message.kind == "stream_delta" || message.streamEvent == "delta") &&
-                state.messages.any { it.streaming && it.senderId == message.senderId && it.streamId == message.streamId }
+                state.messages.any { it.streaming && it.text.isNotBlank() && it.senderId == message.senderId && it.streamId == message.streamId }
             if (!repeatedDelta) {
                 streamingPublishJob?.cancel()
                 streamingPublishJob = null
@@ -1326,7 +1327,7 @@ class WorkspaceViewModel internal constructor(application: Application, private 
             } else if (streamingPublishJob?.isActive != true) {
                 val liveTimeline = timeline
                 streamingPublishJob = viewModelScope.launch {
-                    delay(32)
+                    delay(StreamReplyFrameMillis)
                     val current = mutable.value
                     if (timeline === liveTimeline && timelineTopic == topic && current.page == "chat/$topic" && current.messageTarget == 0L) {
                         mutable.update { it.withTimeline(topic, liveTimeline.messages) }
@@ -1515,7 +1516,8 @@ class WorkspaceViewModel internal constructor(application: Application, private 
         val after = awaitingReplyAfter[topic]
         val agent = workspace.conversations.find { it.id == topic }?.agentId
         val replyStarted = after != null && updatedMessages.any { message ->
-            message.senderId == agent && (message.streaming || message.sequence > after || message.afterSequence >= after)
+            message.senderId == agent && ((message.streaming && message.text.isNotBlank()) ||
+                message.sequence > after || message.afterSequence >= after)
         }
         return copy(messages = updatedMessages, awaitingReplyAfter = if (replyStarted) awaitingReplyAfter - topic else awaitingReplyAfter)
     }

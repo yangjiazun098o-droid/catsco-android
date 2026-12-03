@@ -98,7 +98,11 @@ fun ConversationScreen(state: WorkspaceState, model: WorkspaceViewModel, modifie
             snapshotFlow { input }.conflate().collect { next ->
                 value = withContext(Dispatchers.Default) {
                     val grouped = projectMessages(next.messages, userId, next.names.keys, next.names, next.followups, cache)
-                    grouped.lastOrNull()?.takeIf { it.assistant }?.text?.filter { it.length >= 1200 }?.forEach(documents::parse)
+                    grouped.filter { it.assistant && it.streaming }.forEach { turn ->
+                        turn.text.forEach(documents::parse)
+                    }
+                    grouped.lastOrNull()?.takeIf { it.assistant && !it.streaming }?.text
+                        ?.filter { it.length >= 1200 }?.forEach(documents::parse)
                     ConversationProjection(grouped, next.messages)
                 }
             }

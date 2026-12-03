@@ -104,5 +104,7 @@ dependencies {
     androidTestImplementation(platform(libs.compose.bom))
     androidTestImplementation(libs.compose.test)
     androidTestImplementation(libs.androidx.test.runner)
+    androidTestImplementation(libs.test.websocket.server)
+    androidTestImplementation(libs.test.websocket.tls)
     testImplementation(libs.junit)
 }
