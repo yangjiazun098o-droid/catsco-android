@@ -310,11 +310,18 @@ class SendResponsivenessTest {
         compose.mainClock.autoAdvance = false
         try {
             compose.runOnIdle {
+                // Keep HTTP delivery foreground-equivalent without opening an unrelated test WebSocket.
+                WorkspaceViewModel::class.java.getDeclaredField("active").apply { isAccessible = true }.setBoolean(model, true)
                 history.put(JSONObject("""{"seq_id":3,"from_uid":"send-test","content":"请继续讲故事"}"""))
                 history.put(JSONObject().put("seq_id", 4).put("from_uid", "9").put("content", "**$opening**\n\n- $item"))
                 model.loadMessages(quiet = true)
             }
-            compose.waitUntil(5_000) { model.state.value.replyArrival?.messageId == 4L }
+            compose.waitUntil(5_000) {
+                val received = model.state.value.messages.any { it.sequence == 4L }
+                if (!received) compose.runOnIdle { model.loadMessages(quiet = true) }
+                received
+            }
+            assertEquals(4L, model.state.value.replyArrival?.messageId)
             compose.waitUntil(5_000) {
                 compose.mainClock.advanceTimeBy(32)
                 visibleText().any { it.length in 2 until opening.length && opening.startsWith(it) }
@@ -332,6 +339,7 @@ class SendResponsivenessTest {
             assertNull(model.state.value.replyArrival)
         } finally {
             compose.mainClock.autoAdvance = true
+            compose.runOnIdle { model.foreground(false) }
         }
     }
 
