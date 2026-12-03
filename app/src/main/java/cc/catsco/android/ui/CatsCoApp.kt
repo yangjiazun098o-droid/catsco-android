@@ -868,7 +868,7 @@ internal fun workspaceBackdropBlur(drawer: DrawerState, drawerWidth: Int, agentB
               val frame = if (active) state else lastVoiceFrame
               frame.voiceCapture?.let { phase ->
                   VoiceInputOverlay(phase, frame.voicePreview, frame.voiceLevel, frame.voiceLimit, frame.voiceWarning,
-                      frame.canSendVoice && frame.voiceWarning == null, voiceTargets, model::completeVoiceInput, model::discardVoiceInput,
+                      frame.canSendVoice, voiceTargets, model::completeVoiceInput, model::discardVoiceInput,
                       startedAt = frame.voiceStartedAt, stoppedAt = frame.voiceStoppedAt, backdrop = voiceBackdrop, interactive = active)
               }
           }
@@ -1136,9 +1136,10 @@ internal fun workspaceBackdropBlur(drawer: DrawerState, drawerWidth: Int, agentB
     val stopping = state.voiceCapture == null && state.page.startsWith("chat/") && state.stoppingTopic == state.page.removePrefix("chat/")
     val hasDraft = state.draft.isNotBlank() || state.attachments.isNotEmpty()
     val canSend = hasDraft && !state.busy && !state.sending &&
-        !state.uploading && !state.preview && !stopping && (state.page != "home" || state.employeeId.isNotBlank())
+        !state.uploading && !state.preview && !stopping && !state.voiceDraftProcessing && (state.page != "home" || state.employeeId.isNotBlank())
     val voiceMode = !hasDraft && !state.sending
-    val voiceEnabled = state.voiceCapture != null || (!state.busy && !state.uploading && !state.sending && !state.preview)
+    val voiceEnabled = state.voiceCapture != null || (!state.busy && !state.uploading && !state.sending && !state.preview &&
+        !state.voiceDraftAvailable && !state.voiceDraftProcessing)
     val canHoldInput = voiceHold != null && state.draft.isEmpty() && voiceMode && voiceEnabled &&
         !running && !stopping && !keyboardActive && !attachmentsExpanded && state.voiceCapture == null
     val inputGesture = if (voiceHold != null) Modifier.holdToTalk(
@@ -1203,6 +1204,23 @@ internal fun workspaceBackdropBlur(drawer: DrawerState, drawerWidth: Int, agentB
                         state.attachments, state.session, model.accountImages, previewEnabled = !state.busy,
                         onPreview = model::openAttachment, onRemove = model::removeAttachment,
                     )
+                    if (state.voiceDraftAvailable || state.voiceDraftProcessing) {
+                        Row(Modifier.fillMaxWidth().padding(start = 15.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Text(if (state.voiceDraftProcessing) "正在处理语音草稿…" else "语音草稿",
+                                modifier = Modifier.weight(1f), style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            TextButton(onClick = model::retryVoiceDraft,
+                                enabled = state.voiceDraftAvailable && !state.voiceDraftProcessing && !state.busy && !state.sending) {
+                                Text("重试转写")
+                            }
+                            CatsCoBoundedIconButton(onClick = model::removeVoiceDraft,
+                                enabled = state.voiceDraftAvailable && !state.voiceDraftProcessing && !state.busy && !state.sending,
+                                modifier = Modifier.size(48.dp), visualSize = 32.dp) {
+                                Icon(painterResource(R.drawable.e_close), "移除本机录音", Modifier.size(16.dp),
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        }
+                    }
                     if (state.uploading) LinearProgressIndicator(Modifier.fillMaxWidth())
                     Row(Modifier.padding(horizontal = 8.dp, vertical = CatsCoMobileSpec.composerRowVerticalInset), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
                         CatsCoBoundedIconButton(onClick = {
@@ -1264,7 +1282,6 @@ internal fun workspaceBackdropBlur(drawer: DrawerState, drawerWidth: Int, agentB
                             voiceHold = voiceHold,
                             onSend = submit,
                             onStop = model::stop,
-                            stopEnabled = !state.busy,
                         )
                     }
                 }

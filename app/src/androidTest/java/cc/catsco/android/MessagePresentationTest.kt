@@ -25,6 +25,23 @@ class MessagePresentationTest {
     private fun message(raw: String) = chatMessage(JSONObject(raw))
     private fun project(vararg raw: String) = presentMessages(raw.map(::message), "1", setOf("9", "10"))
 
+    @Test fun realTimeFramesAppendStructuredTextAndReplaceItWithTheFinalMessage() {
+        val timeline = MessageTimeline()
+        timeline.receive(message("""{"topic":"grp_30","from":"usr91","type":"stream_delta","role":"assistant","content":{"type":"text","text":"第一段"},"metadata":{"stream_id":"s","run_id":"run"}}"""))
+        fun reply() = presentMessages(timeline.messages, "1", emptySet()).last()
+        assertEquals(listOf("第一段"), reply().text)
+        timeline.receive(message("""{"topic":"grp_30","from":"usr91","type":"stream_delta","role":"assistant","content":{"type":"text","text":"，第二段"},"metadata":{"stream_id":"s"}}"""))
+        assertTrue(reply().assistant)
+        assertTrue(reply().streaming)
+        assertEquals(listOf("第一段，第二段"), reply().text)
+        timeline.receive(message("""{"topic":"grp_30","from":"usr91","type":"stream_delta","content":"","metadata":{"stream_id":"stop","stream_event":"task_control","control":"task_control_result"}}"""))
+        assertEquals(1, timeline.messages.size)
+        timeline.receive(message("""{"topic":"grp_30","from":"usr91","seq":12,"role":"assistant","type":"text","content":"第一段，第二段。","metadata":{"stream_id":"s","run_id":"run"}}"""))
+        assertEquals(1, timeline.messages.size)
+        assertFalse(reply().streaming)
+        assertEquals(listOf("第一段，第二段。"), reply().text)
+    }
+
     @Test fun shellEnvelopeFailureOverridesFalseTransportFlag() {
         val turn = project("""{"id":1,"from_uid":9,"content_blocks":[
             {"type":"tool_use","id":"a","name":"execute_shell","input":{"command":"ls /missing","description":"查找本会话文件"}},

@@ -10,6 +10,7 @@ import cc.catsco.core.Session
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
@@ -27,12 +28,16 @@ import okhttp3.WebSocketListener
 import okio.ByteString
 import okio.ByteString.Companion.toByteString
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import kotlin.math.sqrt
 
 enum class VoiceCapture { Connecting, Recording, Finalizing, Ready }
 internal enum class VoiceDestination { Cancel, Edit, Send }
 
 internal const val VoiceCharacterLimit = 4_000
+private const val PcmFrameBytes = 3_200
+internal const val VoiceDraftMaxBytes = PcmFrameBytes * 10 * 60 * 5
+internal data class VoiceRecognition(val text: String, val unsentAudio: ByteArray?, val warning: String?)
 
 internal fun String.voiceCharacterCount(): Int = codePointCount(0, length)
 
@@ -54,29 +59,74 @@ internal class VoiceTranscription(private val repository: HttpWorkspaceRepositor
         session: Session,
         stop: CompletableDeferred<Unit>,
         characterLimit: Int,
+        offline: Boolean,
         onAudioReady: () -> Unit,
         onAudioStopped: () -> Unit,
         onLevel: (Float) -> Unit,
         onText: (String) -> Unit,
-    ): String = coroutineScope {
-        // One microphone stream feeds successive recognition sessions. Keep the PCM
-        // queued while a socket opens or the preceding segment finalizes.
-        val frames = Channel<ByteString>(120)
-        val capture = launch(Dispatchers.IO) {
+        onNetworkFailure: (String) -> Unit,
+    ): VoiceRecognition = coroutineScope {
+        val frames = Channel<ByteString>(Channel.UNLIMITED)
+        val recorded = ByteArrayOutputStream()
+        val capture = async(Dispatchers.IO) {
             try {
-                record(frames, stop, onAudioReady, onLevel)
-                withContext(Dispatchers.Main.immediate) { onAudioStopped() }
+                record(frames, stop, recorded, onAudioReady, onLevel)
                 frames.close()
+                null
             } catch (canceled: CancellationException) {
                 throw canceled
             } catch (failure: Exception) {
                 frames.close(failure)
+                failure
+            } finally {
+                withContext(Dispatchers.Main.immediate) { onAudioStopped() }
+            }
+        }
+        var text = ""
+        val connectionWarning = "转写暂不可用，录音可先保存在本机。"
+        try {
+            val warning = try {
+                if (offline) throw VoiceTranscriptionFailure(connectionWarning)
+                text = recognizeFrames(session, frames, stop, characterLimit) { update ->
+                    if (update.isNotBlank()) text = update
+                    onText(text)
+                }.ifBlank { text }
+                null
+            } catch (canceled: CancellationException) {
+                throw canceled
+            } catch (_: Exception) {
+                frames.cancel()
+                onNetworkFailure(connectionWarning)
+                connectionWarning
+            }
+            val captureFailure = capture.await()
+            if (recorded.size() == 0 && captureFailure != null) throw captureFailure
+            val recovery = if ((warning != null || captureFailure != null) && recorded.size() > 0) recorded.toByteArray() else null
+            VoiceRecognition(text, recovery, warning ?: captureFailure?.message)
+        } finally {
+            capture.cancel()
+            frames.cancel()
+        }
+    }
+
+    suspend fun retry(session: Session, audio: ByteArray, limit: Int): String = coroutineScope {
+        val frames = Channel<ByteString>(1)
+        val stop = CompletableDeferred<Unit>()
+        val feed = launch(Dispatchers.Default) {
+            try {
+                for (offset in audio.indices step PcmFrameBytes) {
+                    if (stop.isCompleted) break
+                    frames.send(audio.toByteString(offset, minOf(PcmFrameBytes, audio.size - offset)))
+                    if (offset + PcmFrameBytes < audio.size) delay(100)
+                }
+            } finally {
+                frames.close()
             }
         }
         try {
-            recognizeFrames(session, frames, stop, characterLimit, onText)
+            recognizeFrames(session, frames, stop, limit) {}
         } finally {
-            capture.cancel()
+            feed.cancel()
             frames.cancel()
         }
     }
@@ -257,13 +307,14 @@ internal class VoiceTranscription(private val repository: HttpWorkspaceRepositor
     private suspend fun record(
         frames: Channel<ByteString>,
         stop: CompletableDeferred<Unit>,
+        recorded: ByteArrayOutputStream,
         onAudioReady: () -> Unit,
         onLevel: (Float) -> Unit,
     ) {
         val sampleRate = 16_000
         val channel = AudioFormat.CHANNEL_IN_MONO
         val encoding = AudioFormat.ENCODING_PCM_16BIT
-        val frame = ShortArray(1_600) // 100 ms at 16 kHz.
+        val frame = ShortArray(PcmFrameBytes / 2) // 100 ms at 16 kHz.
         val bytes = ByteArray(frame.size * 2)
         val minimumBuffer = AudioRecord.getMinBufferSize(sampleRate, channel, encoding)
         if (minimumBuffer <= 0) throw VoiceTranscriptionFailure("麦克风暂时不可用，请重试。")
@@ -286,19 +337,20 @@ internal class VoiceTranscription(private val repository: HttpWorkspaceRepositor
                 }
                 filled += count
                 if (filled == frame.size) {
-                    val level = publishFrame(frames, frame, bytes, filled)
+                    val level = publishFrame(frames, recorded, frame, bytes, filled)
                     withContext(Dispatchers.Main.immediate) { onLevel(level) }
                     filled = 0
+                    if (recorded.size() >= VoiceDraftMaxBytes) stop.complete(Unit)
                 }
             }
-            if (filled > 0) publishFrame(frames, frame, bytes, filled)
+            if (filled > 0) publishFrame(frames, recorded, frame, bytes, filled)
         } finally {
             if (recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING) runCatching { recorder.stop() }
             recorder.release()
         }
     }
 
-    private fun publishFrame(frames: Channel<ByteString>, frame: ShortArray, bytes: ByteArray, size: Int): Float {
+    private fun publishFrame(frames: Channel<ByteString>, recorded: ByteArrayOutputStream, frame: ShortArray, bytes: ByteArray, size: Int): Float {
         var energy = 0.0
         for (index in 0 until size) {
             val sample = frame[index].toInt()
@@ -307,9 +359,8 @@ internal class VoiceTranscription(private val repository: HttpWorkspaceRepositor
             val normalized = sample / 32768.0
             energy += normalized * normalized
         }
-        if (frames.trySend(bytes.toByteString(0, size * 2)).isFailure) {
-            throw VoiceTranscriptionFailure("网络连接不稳定，录音已停止。")
-        }
+        recorded.write(bytes, 0, size * 2)
+        frames.trySend(bytes.toByteString(0, size * 2))
         return (sqrt(energy / size) * 7).toFloat().coerceIn(0f, 1f)
     }
 

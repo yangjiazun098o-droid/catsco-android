@@ -3,10 +3,13 @@ package cc.catsco.android.data
 import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
+import android.util.AtomicFile
 import android.util.Base64
 import cc.catsco.core.*
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
+import java.nio.ByteBuffer
 import java.security.KeyStore
 import java.security.MessageDigest
 import javax.crypto.Cipher
@@ -14,11 +17,14 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
+internal data class VoiceDraftAudio(val pcm: ByteArray, val insertedText: String)
+
 class AccountStorage(context: Context) {
     private val prefs = context.getSharedPreferences("encrypted_workspace", Context.MODE_PRIVATE)
-    private fun prefix(session: Session): String = MessageDigest.getInstance("SHA-256")
-        .digest("${session.server.value}\n${session.userId}".toByteArray())
-        .joinToString("") { "%02x".format(it) } + ":"
+    private val voiceDrafts = File(context.noBackupFilesDir, "voice-drafts")
+    private fun digest(value: String): String = MessageDigest.getInstance("SHA-256")
+        .digest(value.toByteArray()).joinToString("") { "%02x".format(it) }
+    private fun prefix(session: Session): String = digest("${session.server.value}\n${session.userId}") + ":"
 
     private companion object {
         // The activity and scheduled checker share a single key even on first use.
@@ -63,6 +69,52 @@ class AccountStorage(context: Context) {
         .put("task_title", draft.taskTitle).put("task_creation_id", draft.taskCreationId).put("task_followup", draft.followup)
         .put("quote", draft.quote?.let { JSONObject().put("message_id", it.messageId).put("sender_name", it.senderName).put("text", it.text) }).toString())
 
+    private fun voiceDraftDir(session: Session) = File(voiceDrafts, prefix(session).removeSuffix(":"))
+    private fun voiceDraftFile(session: Session, topic: String) = AtomicFile(File(voiceDraftDir(session), digest(topic)))
+
+    internal fun hasVoiceDraft(session: Session, topic: String): Boolean = voiceDraftFile(session, topic).baseFile.isFile
+
+    internal fun saveVoiceDraft(session: Session, topic: String, draft: VoiceDraftAudio) {
+        require(draft.pcm.size in 1..VoiceDraftMaxBytes)
+        val transcript = draft.insertedText.toByteArray()
+        val data = ByteBuffer.allocate(Int.SIZE_BYTES + transcript.size + draft.pcm.size)
+            .putInt(transcript.size).put(transcript).put(draft.pcm).array()
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding").apply {
+            init(Cipher.ENCRYPT_MODE, key)
+            updateAAD((prefix(session) + topic).toByteArray())
+        }
+        val file = voiceDraftFile(session, topic)
+        val output = file.startWrite()
+        try {
+            output.write(cipher.iv)
+            output.write(cipher.doFinal(data))
+            file.finishWrite(output)
+        } catch (error: Exception) {
+            file.failWrite(output)
+            throw error
+        }
+    }
+
+    internal fun loadVoiceDraft(session: Session, topic: String): VoiceDraftAudio? {
+        if (!hasVoiceDraft(session, topic)) return null
+        val encrypted = voiceDraftFile(session, topic).readFully()
+        val ivSize = 12
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding").apply {
+            init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, encrypted, 0, ivSize))
+            updateAAD((prefix(session) + topic).toByteArray())
+        }
+        val data = ByteBuffer.wrap(cipher.doFinal(encrypted, ivSize, encrypted.size - ivSize))
+        val textSize = data.int
+        check(textSize in 0 until data.remaining()) { "无法读取语音草稿。" }
+        val text = ByteArray(textSize).also(data::get).toString(Charsets.UTF_8)
+        return VoiceDraftAudio(ByteArray(data.remaining()).also(data::get), text)
+    }
+
+    internal fun removeVoiceDraft(session: Session, topic: String) {
+        voiceDraftFile(session, topic).delete()
+        check(!hasVoiceDraft(session, topic)) { "无法移除本机录音。" }
+    }
+
     fun workspace(session: Session): Workspace = cachedWorkspace(session) ?: Workspace()
 
     fun lastTaskEmployeeId(session: Session): String = read(session, "new-task:last-employee").orEmpty()
@@ -100,6 +152,7 @@ class AccountStorage(context: Context) {
         val editor = prefs.edit()
         prefs.all.keys.filter { it.startsWith(prefix) }.forEach(editor::remove)
         check(editor.commit()) { "无法清除本机资料。" }
+        clearVoiceDrafts(session)
     }
 
     internal fun clearOfflineData(session: Session, includeDrafts: Boolean) {
@@ -114,6 +167,11 @@ class AccountStorage(context: Context) {
             }
         }
         check(editor.commit()) { "无法清除本机缓存。" }
+        if (includeDrafts) clearVoiceDrafts(session)
+    }
+
+    private fun clearVoiceDrafts(session: Session) {
+        voiceDraftDir(session).listFiles()?.forEach { check(it.delete() || !it.exists()) { "无法移除本机录音。" } }
     }
 
     internal fun removeHistory(session: Session, topic: String) {
@@ -132,6 +190,21 @@ internal fun Attachment.withImageHint(type: String): Attachment =
 fun chatMessage(raw: JSONObject): ChatMessage {
     val metadata = raw.optJSONObject("metadata") ?: runCatching { JSONObject(raw.optString("metadata")) }.getOrDefault(JSONObject())
     val content = raw.opt("content")
+    val transportKind = raw.first("type", "msg_type")
+    val streamEvent = metadata.optString("stream_event")
+    val streamId = metadata.first("stream_id").ifBlank { raw.optString("_stream_id") }.trim()
+    val runId = metadata.first("run_id", "runId")
+    val turnId = metadata.first("turn_id", "turnId", "response_id", "responseId").ifBlank { runId }
+    if (transportKind == "stream_delta" || streamEvent == "delta") {
+        val fragment = when (content) {
+            is String -> content
+            is JSONObject -> content.opt("text") as? String ?: ""
+            else -> ""
+        }
+        return ChatMessage(0, raw.first("from_uid", "from").removePrefix("usr"),
+            raw.first("from_name", "sender_name"), fragment, "stream_delta", streamId, streamEvent,
+            raw = raw.toString(), turnId = turnId, presentationRole = metadata.optString("presentation_role"), runId = runId)
+    }
     val decoded = when (content) {
         is JSONObject -> content
         is String -> runCatching { JSONObject(content) }.getOrNull()
@@ -151,7 +224,7 @@ fun chatMessage(raw: JSONObject): ChatMessage {
         .map { attachment(it.optJSONObject("payload") ?: it).withImageHint(it.optString("type")) }
         .filter { it.url.isNotBlank() }.toMutableList()
     val workingTypes = setOf("thinking", "tool_use", "tool_call", "tool_result", "assistant_text", "reasoning", "runtime_plan")
-    val explicitKind = raw.first("type", "msg_type").ifBlank { decoded?.optString("type").orEmpty().ifBlank { "text" } }
+    val explicitKind = transportKind.ifBlank { decoded?.optString("type").orEmpty().ifBlank { "text" } }
     val planPayload = decoded?.optJSONObject("payload") ?: raw.optJSONObject("payload")
     val hasPlan = listOf(decoded?.opt("steps"), decoded?.opt("plan"), planPayload?.opt("steps"), planPayload?.opt("plan"), decoded?.optJSONObject("plan")?.opt("steps"))
         .any { (decodedJson(it) as? JSONArray)?.length()?.let { count -> count > 0 } == true }
@@ -179,9 +252,9 @@ fun chatMessage(raw: JSONObject): ChatMessage {
     return ChatMessage(
         listOf(raw.optLong("seq_id"), raw.optLong("id"), raw.optLong("seq")).firstOrNull { it > 0 } ?: 0,
         raw.first("from_uid", "from").removePrefix("usr"), raw.first("from_name", "sender_name"), text,
-        kind, metadata.first("stream_id").ifBlank { raw.optString("_stream_id") }, metadata.optString("stream_event"),
+        kind, streamId, streamEvent,
         raw.optString("client_msg_id"), files, raw.toString(),
-        turnId = metadata.first("turn_id", "turnId", "response_id", "responseId", "run_id", "runId", "stream_id"),
+        turnId = turnId.ifBlank { streamId },
         revision = maxOf(decoded?.optLong("revision") ?: 0, planPayload?.optLong("revision") ?: 0),
         blocks = blocks.map(JSONObject::toString),
         afterSequence = raw.optLong("_after_sequence"),

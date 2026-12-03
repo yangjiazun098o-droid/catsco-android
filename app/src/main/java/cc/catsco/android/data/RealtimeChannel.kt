@@ -8,7 +8,7 @@ import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
 class RealtimeChannel(
-    private val client: OkHttpClient,
+    private val client: WebSocket.Factory,
     private val scope: CoroutineScope,
     private val onState: (String) -> Unit,
     private val onEvent: (JSONObject) -> Unit,
@@ -21,6 +21,18 @@ class RealtimeChannel(
     @Volatile private var connected = false
     @Volatile private var runScopedStop = false
     private val pending = ConcurrentHashMap<String, CompletableDeferred<JSONObject>>()
+    private val taskStops = ConcurrentHashMap<String, TaskStopReceipt>()
+
+    private class TaskStopReceipt(val topic: String, val agentId: String, val runId: String) {
+        val result = CompletableDeferred<String>()
+
+        fun receive(data: JSONObject, metadata: JSONObject) {
+            if (data.optString("topic") == topic && data.first("from_uid", "from").removePrefix("usr") == agentId &&
+                metadata.optString("run_id") == runId && metadata.optString("control") == "task_control_result") {
+                result.complete(metadata.optString("result"))
+            }
+        }
+    }
 
     fun connect(session: Session) {
         disconnect()
@@ -65,6 +77,11 @@ class RealtimeChannel(
                                     if (it.optInt("code") >= 400) waiter.completeExceptionally(ApiFailure(it.optInt("code"))) else waiter.complete(it)
                                 }
                             }
+                            val data = event.optJSONObject("data")
+                            val metadata = data?.optJSONObject("metadata")
+                            if (data != null && metadata?.optString("stream_event") == "task_control") {
+                                taskStops[metadata.optString("stream_id")]?.receive(data, metadata)
+                            }
                             onEvent(event)
                         }
                     }
@@ -76,6 +93,7 @@ class RealtimeChannel(
                             connected = false
                             pending.values.forEach { it.completeExceptionally(IllegalStateException("实时连接已断开，请刷新任务状态。")) }
                             pending.clear()
+                            failTaskStops()
                             onState("正在重连")
                             retry?.cancel()
                             retry = scope.launch { delay((1L shl retryAttempt.coerceAtMost(5)) * 1000); open(retryAttempt + 1) }
@@ -104,6 +122,8 @@ class RealtimeChannel(
     }
 
     suspend fun stop(topic: String, agentId: String, expectedRunId: String): Boolean {
+        val target = agentId.toLongOrNull()?.takeIf { it > 0 }
+        if (connected && target != null && expectedRunId.isNotEmpty() && stopTask(topic, target, expectedRunId)) return true
         if (!connected || (expectedRunId.isNotEmpty() && !runScopedStop)) return false
         val id = UUID.randomUUID().toString()
         val waiter = CompletableDeferred<JSONObject>()
@@ -125,11 +145,54 @@ class RealtimeChannel(
         return true
     }
 
+    private suspend fun stopTask(topic: String, agentId: Long, runId: String): Boolean {
+        val id = UUID.randomUUID().toString()
+        val waiter = CompletableDeferred<JSONObject>()
+        val receipt = TaskStopReceipt(topic, agentId.toString(), runId)
+        val metadata = JSONObject().put("stream_id", id).put("run_id", runId)
+            .put("target_bot_uid", agentId).put("control", "stop_task")
+        val packet = JSONObject().put("pub", JSONObject().put("id", id).put("topic", topic)
+            .put("type", "stream_delta").put("content", "").put("metadata", metadata))
+        pending[id] = waiter
+        taskStops[id] = receipt
+        try {
+            if (socket?.send(packet.toString()) != true) return false
+            val ack = try { withTimeoutOrNull(10_000) { waiter.await() } }
+            catch (error: ApiFailure) {
+                if (error.status in setOf(404, 405)) return false
+                if (error.status == 501 && runScopedStop) return false
+                if (error.status == 501) error("当前 Agent 版本暂不支持停止任务。")
+                if (error.status == 503) error("Agent 的实时连接暂不可用，请稍后重试。")
+                throw error
+            }
+            val params = ack?.optJSONObject("params")
+            if (ack?.optInt("code") == 200 && ack.optString("topic") == topic && params?.optString("stream_id") == id) return false
+            check(ack?.optInt("code") == 202 && ack.optString("topic") == topic &&
+                params?.optString("stream_id") == id && params.optString("task_control") == "task-control.v1") {
+                "停止请求尚未确认，请检查任务状态。"
+            }
+            when (withTimeoutOrNull(10_000) { receipt.result.await() }) {
+                "accepted" -> return true
+                "rejected", "expired" -> error("Agent 未接受停止请求，请查看任务状态后重试。")
+                else -> error("尚未收到 Agent 的停止确认，请查看任务状态。")
+            }
+        } finally {
+            pending.remove(id)
+            taskStops.remove(id)
+        }
+    }
+
+    private fun failTaskStops() {
+        taskStops.values.forEach { it.result.completeExceptionally(IllegalStateException("实时连接已断开，请刷新任务状态。")) }
+        taskStops.clear()
+    }
+
     fun disconnect() {
         generation++
         retry?.cancel(); retry = null
         socket?.cancel(); socket = null; connected = false
         pending.values.forEach { it.completeExceptionally(IllegalStateException("实时连接已断开，请检查任务状态。")) }; pending.clear()
+        failTaskStops()
         onState("未连接")
     }
 }

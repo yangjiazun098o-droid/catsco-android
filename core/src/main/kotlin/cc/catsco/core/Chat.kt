@@ -21,15 +21,17 @@ data class ChatMessage(
     val revision: Long = 0,
     val blocks: List<String> = emptyList(),
     val afterSequence: Long = 0,
+    val presentationRole: String = "",
+    val runId: String = "",
 ) {
-    val key: String get() = when { kind == "runtime_plan" -> "plan:$senderId"; streaming -> "stream:$streamId"; else -> "message:$sequence" }
+    val key: String get() = when { kind == "runtime_plan" -> "plan:$senderId"; kind == "stream_delta" -> "stream:$senderId:$streamId"; else -> "message:$sequence" }
 }
 
 /** Merges HTTP history and socket echoes without replaying a finished stream. */
 class MessageTimeline {
     private val records = mutableMapOf<Long, ChatMessage>()
-    private val streams = linkedMapOf<String, ChatMessage>()
-    private val finalized = mutableSetOf<String>()
+    private val streams = linkedMapOf<Pair<String, String>, ChatMessage>()
+    private val finalized = mutableSetOf<Pair<String, String>>()
     private val plans = linkedMapOf<String, ChatMessage>()
     val messages: List<ChatMessage> get() = records.values.sortedBy { it.sequence } + streams.values + plans.values
     var historySyncedThrough: Long = 0
@@ -40,6 +42,7 @@ class MessageTimeline {
     }
 
     fun receive(message: ChatMessage) {
+        if (message.streamEvent == "task_control") return
         if (message.kind == "runtime_plan") {
             val anchor = message.afterSequence.takeIf { it > 0 } ?: message.sequence.takeIf { it > 0 } ?: (records.keys.maxOrNull() ?: 0)
             val anchored = message.copy(afterSequence = anchor)
@@ -50,25 +53,46 @@ class MessageTimeline {
             return
         }
         val stream = message.streamId
+        val streamKey = message.senderId to stream
         if (message.kind == "stream_cancel" || message.streamEvent == "cancel") {
-            if (stream.isNotEmpty()) { streams.remove(stream); finalized.add(stream) }
+            if (stream.isNotEmpty()) { streams.remove(streamKey); finalized.add(streamKey) }
             return
         }
         if (message.kind == "stream_delta" || message.streamEvent == "delta") {
-            if (stream.isBlank() || stream in finalized) return
-            val prior = streams[stream]
-            streams[stream] = message.copy(
+            if (stream.isBlank() || streamKey in finalized || message.text.isEmpty()) return
+            val prior = streams[streamKey]
+            streams[streamKey] = message.copy(
                 text = prior?.text.orEmpty() + message.text,
                 streaming = true,
+                senderName = message.senderName.ifBlank { prior?.senderName.orEmpty() },
+                turnId = message.turnId.ifBlank { prior?.turnId.orEmpty() },
+                presentationRole = message.presentationRole.ifBlank { prior?.presentationRole.orEmpty() },
+                runId = message.runId.ifBlank { prior?.runId.orEmpty() },
             )
             return
         }
         if (message.sequence <= 0) return
-        if (stream.isNotEmpty()) { finalized.add(stream); streams.remove(stream) }
-        records[message.sequence] = message.copy(streaming = false)
+        if (stream.isNotEmpty() && message.kind in setOf("text", "assistant_text")) {
+            finalized.add(streamKey)
+            streams.remove(streamKey)
+        }
+        val stored = message.copy(streaming = false)
+        if (records[message.sequence] != stored) records[message.sequence] = stored
     }
 
     fun merge(history: List<ChatMessage>) = history.sortedBy { it.sequence }.forEach(::receive)
+
+    fun finishRunStreams(senderId: String, runId: String): Boolean {
+        var changed = false
+        for ((key, stream) in streams) {
+            if (stream.streaming && stream.senderId == senderId && stream.runId.ifBlank { stream.turnId } == runId) {
+                streams[key] = stream.copy(streaming = false)
+                finalized.add(key)
+                changed = true
+            }
+        }
+        return changed
+    }
 }
 
 data class MessageHistoryPage(val messages: List<ChatMessage>, val beforeId: Long, val hasMore: Boolean)

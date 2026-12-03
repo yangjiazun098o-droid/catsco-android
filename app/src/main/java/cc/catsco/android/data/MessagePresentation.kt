@@ -81,6 +81,8 @@ private fun messageBlocks(message: ChatMessage, fields: MessageFields): List<JSO
     val blocks = stored.ifEmpty {
         val content = jsonObject(raw.opt("content"))
         listOf(when {
+            message.kind == "stream_delta" -> JSONObject().put("type", "text").put("text", message.text)
+                .put("presentation_role", message.presentationRole)
             message.kind == "runtime_plan" -> JSONObject().put("type", "runtime_plan")
                 .put("payload", content.optJSONObject("payload") ?: raw.optJSONObject("payload") ?: content)
             content.first("type").isNotBlank() -> content
@@ -142,7 +144,7 @@ internal fun projectMessages(messages: List<ChatMessage>, currentUser: String, a
     fun assistant(message: ChatMessage): Boolean {
         if (message.senderId == currentUser) return false
         val decoded = fields.getValue(message)
-        return message.senderId in agentIds || decoded.metadata.first("role", "sender_type") in assistantRoles ||
+        return message.kind == "stream_delta" || message.senderId in agentIds || decoded.metadata.first("role", "sender_type") in assistantRoles ||
             decoded.raw.optString("role") == "assistant" || blocks[message.key].orEmpty().any { it.optString("type") in processTypes }
     }
     val groups = mutableListOf<MutableList<ChatMessage>>()

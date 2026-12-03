@@ -26,6 +26,9 @@ internal data class OutcomeCursor(val micros: Long, val id: Long) : Comparable<O
 
 internal data class OutcomePage(val statuses: List<ConversationRunStatus>, val next: OutcomeCursor, val hasMore: Boolean)
 
+internal val ConversationRunStatus.isRunning: Boolean
+    get() = state in setOf("running", "waiting", "queued", "working", "pending")
+
 internal suspend fun HttpWorkspaceRepository.taskOutcomes(session: Session, after: OutcomeCursor): OutcomePage {
     val value = api(session.server, "/api/conversations/task-outcomes", session.token,
         query = mapOf("after_us" to after.micros.toString(), "after_id" to after.id.toString()))
@@ -44,7 +47,7 @@ internal fun conversationRunStatus(value: JSONObject, fallbackTopic: String = ""
     val time = notificationTimestamp(value.optString("updated_at"))
     if (runId.isBlank() || time == 0L) return null
     return ConversationRunStatus(topic, runId, value.first("state"), value.first("summary"), value.first("error"),
-        value.first("source_uid"), time)
+        value.first("source_uid").removePrefix("usr"), time)
 }
 
 private fun notificationTimestamp(value: String): Long =

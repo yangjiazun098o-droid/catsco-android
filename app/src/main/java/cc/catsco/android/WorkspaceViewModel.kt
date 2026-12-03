@@ -3,6 +3,7 @@ package cc.catsco.android
 import android.app.Application
 import android.Manifest
 import android.content.pm.PackageManager
+import android.net.ConnectivityManager
 import android.net.Uri
 import android.os.SystemClock
 import android.provider.OpenableColumns
@@ -46,6 +47,7 @@ private const val RecentHistoryLimit = 8
 private const val RecentHistoryCharLimit = 256 * 1024
 private data class RecentHistory(val messages: List<ChatMessage>, val syncedThrough: Long)
 private data class CachedAccountPage(val resource: ResourceState, val loadedAt: Long)
+private data class TaskStop(val topic: String, val agentId: String, val runId: String)
 
 private data class AccountCacheWrite(
     val session: Session,
@@ -94,6 +96,8 @@ data class WorkspaceState(
     val localDataEpoch: Int = 0,
     val skillTargetId: String = "",
     val voiceCapture: VoiceCapture? = null,
+    val voiceDraftAvailable: Boolean = false,
+    val voiceDraftProcessing: Boolean = false,
     val voicePreview: String = "",
     val voiceLevel: Float = 0f,
     val voiceStartedAt: Long? = null,
@@ -160,6 +164,10 @@ class WorkspaceViewModel internal constructor(application: Application, private 
     private var voiceJob: Job? = null
     private var voiceStop: CompletableDeferred<Unit>? = null
     private var voiceDestination: VoiceDestination? = null
+    private var voicePendingAudio: ByteArray? = null
+    private var voiceDraftWorkTopic: String? = null
+    private var voiceDraftCheck: Job? = null
+    private var voiceDraftRetry: Job? = null
     private var voiceTaskTitle = ""
     private var employeeSelectionExplicit = false
     private var restoreTaskEmployeeAfterConversation = false
@@ -195,6 +203,9 @@ class WorkspaceViewModel internal constructor(application: Application, private 
     internal val inSettingsFlow: Boolean
         get() = mutable.value.page == "settings" || "settings" in pages
     private var timeline = MessageTimeline()
+    private var stagedTask: Pair<String, MessageTimeline>? = null
+    private var pendingTaskStop: TaskStop? = null
+    private var stopJob: Job? = null
     private var timelineTopic = ""
     private val channel = RealtimeChannel(live.client, viewModelScope,
         onState = { status -> viewModelScope.launch { mutable.update { it.copy(connection = status) } } },
@@ -411,6 +422,9 @@ class WorkspaceViewModel internal constructor(application: Application, private 
     private fun resetWorkspace(keepAuthentication: Boolean = false) {
         TaskOutcomeReminders.cancel(getApplication())
         discardVoiceInput()
+        voiceDraftRetry?.cancel()
+        voiceDraftCheck?.cancel()
+        voiceDraftWorkTopic = null
         generation++
         notificationInbox.value = WorkspaceNotificationInbox()
         observedRunStarts.clear()
@@ -432,6 +446,9 @@ class WorkspaceViewModel internal constructor(application: Application, private 
             previous?.cancel()
         }
         streamingPublishJob?.cancel()
+        stopJob?.cancel()
+        pendingTaskStop = null
+        stagedTask = null
         realtimeFallback = false
         refreshingConversationsOnly = false
         actions.toList().forEach { it.cancel() }
@@ -466,10 +483,7 @@ class WorkspaceViewModel internal constructor(application: Application, private 
                 if (inbox.since > 0) TaskOutcomeReminders.schedule(getApplication(), session, inbox.cursor.micros)
             }
             if (mutable.value.voiceCapture != null) {
-                voiceJob?.cancel()
-                voiceDestination = VoiceDestination.Edit
-                val preview = mutable.value.voicePreview
-                finishVoiceInput(preview, if (preview.isBlank()) "录音已停止。" else "录音已停止，已识别的文字已放入草稿。")
+                completeVoiceInput(VoiceDestination.Edit)
             }
             pollingJob?.cancel()
             persistComposer(); channel.disconnect()
@@ -512,7 +526,20 @@ class WorkspaceViewModel internal constructor(application: Application, private 
         val saved = composerDraft(session, topic)
         mutable.update { it.copy(draft = saved.text, attachments = saved.attachments, quote = saved.quote,
             newTaskTitle = if (it.page == "home") saved.taskTitle else "",
-            taskCreationUncertain = it.page == "home" && saved.pendingTaskAgent.isNotEmpty()) }
+            taskCreationUncertain = it.page == "home" && saved.pendingTaskAgent.isNotEmpty(),
+            voiceDraftAvailable = false, voiceDraftProcessing = voiceDraftWorkTopic == topic) }
+        checkVoiceDraft(session, topic)
+    }
+
+    private fun checkVoiceDraft(session: Session, topic: String) {
+        voiceDraftCheck?.cancel()
+        val target = currentVoiceInputTarget()
+        voiceDraftCheck = viewModelScope.launch {
+            val available = withContext(Dispatchers.IO) { storage.hasVoiceDraft(session, topic) }
+            if (target == currentVoiceInputTarget() && topic == currentDraftTopic()) {
+                mutable.update { it.copy(voiceDraftAvailable = available, voiceDraftProcessing = voiceDraftWorkTopic == topic) }
+            }
+        }
     }
 
     fun navigate(page: String) {
@@ -691,7 +718,7 @@ class WorkspaceViewModel internal constructor(application: Application, private 
         val confirmedTopic = page.removePrefix("chat/")
         if (confirmedMessage != null) {
             if (timelineTopic != confirmedTopic) {
-                timeline = MessageTimeline()
+                timeline = stagedTask?.takeIf { it.first == confirmedTopic }?.second ?: MessageTimeline()
                 timelineTopic = confirmedTopic
             }
             timeline.receive(confirmedMessage)
@@ -709,8 +736,9 @@ class WorkspaceViewModel internal constructor(application: Application, private 
         if (page.startsWith("chat/")) {
             val topic = page.removePrefix("chat/")
             if (timelineTopic != topic) {
-                timeline = MessageTimeline(); timelineTopic = topic
-                mutable.update { it.copy(messages = emptyList(), beforeId = 0, hasMore = false) }
+                timeline = stagedTask?.takeIf { it.first == topic }?.second ?: MessageTimeline()
+                timelineTopic = topic
+                mutable.update { it.withTimeline(topic, timeline.messages).copy(beforeId = 0, hasMore = false) }
             }
             channel.attention(topic)
             if (confirmedMessage == null) loadMessages(restoreCache = timeline.messages.isEmpty())
@@ -740,7 +768,8 @@ class WorkspaceViewModel internal constructor(application: Application, private 
         refreshingConversationsOnly = conversationsOnly
         refreshJob = viewModelScope.launch(start = CoroutineStart.LAZY) {
             try {
-                val workspace = if (conversationsOnly) {
+                val runStatusesAtRequest = mutable.value.workspace.conversations.associate { it.id to it.runStatus }
+                val receivedWorkspace = if (conversationsOnly) {
                     val conversations = repository.conversations(session)
                     mutable.value.workspace.copy(conversations = conversations)
                 } else {
@@ -750,6 +779,15 @@ class WorkspaceViewModel internal constructor(application: Application, private 
                 }
                 ensureActive()
                 if (epoch != generation) return@launch
+                val currentConversations = mutable.value.workspace.conversations.associateBy { it.id }
+                val workspace = receivedWorkspace.copy(conversations = receivedWorkspace.conversations.map { incoming ->
+                    val current = currentConversations[incoming.id]?.runStatus
+                    val older = incoming.runStatus?.let { current != null && current.updatedAt > it.updatedAt }
+                        ?: (current != runStatusesAtRequest[incoming.id])
+                    if (current != null && older) {
+                        incoming.copy(active = current.isRunning, runStatus = current)
+                    } else incoming
+                })
                 val workspaceChanged = workspace.conversations != mutable.value.workspace.conversations ||
                     workspace.employees != mutable.value.workspace.employees
                 if (mutable.value.workspace.employees.map { it.id }.toSet() != workspace.employees.map { it.id }.toSet()) {
@@ -758,13 +796,10 @@ class WorkspaceViewModel internal constructor(application: Application, private 
                 mutable.update {
                     val keepSelection = (employeeSelectionExplicit || it.sending || it.taskCreationUncertain || it.draft.isNotBlank() || it.attachments.isNotEmpty()) &&
                         workspace.employees.any { agent -> agent.id == it.employeeId }
-                    val stoppingTopic = it.stoppingTopic.takeIf { topic ->
-                        it.busy || workspace.conversations.any { conversation -> conversation.id == topic && conversation.active }
-                    }.orEmpty()
                     it.copy(workspace = workspace.copy(projects = it.workspace.projects),
                         awaitingReplyAfter = it.awaitingReplyAfter - workspace.conversations.filter { chat -> chat.active }.map { chat -> chat.id }.toSet(),
                         employeeId = if (conversationsOnly || keepSelection) it.employeeId else workspace.employees.defaultTaskEmployeeId(lastTaskEmployeeId),
-                        stoppingTopic = stoppingTopic, lastSyncedAt = System.currentTimeMillis())
+                        lastSyncedAt = System.currentTimeMillis())
                 }
                 if (!mutable.value.preview) {
                     workspace.conversations.mapNotNull { it.runStatus }.sortedBy { it.updatedAt }.forEach(::receiveRunStatus)
@@ -867,7 +902,8 @@ class WorkspaceViewModel internal constructor(application: Application, private 
     fun startVoiceInput(taskTitle: String): Boolean {
         val state = mutable.value
         val session = state.session ?: return false
-        if (voiceInputTarget != null || state.busy || state.uploading || state.sending || !active) return false
+        if (voiceInputTarget != null || state.busy || state.uploading || state.sending || !active ||
+            state.voiceDraftAvailable || voiceDraftWorkTopic != null) return false
         if (getApplication<Application>().checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) return false
         val prefix = voiceDraftPrefix(state.draft)
         val limit = VoiceCharacterLimit - prefix.voiceCharacterCount()
@@ -879,13 +915,14 @@ class WorkspaceViewModel internal constructor(application: Application, private 
         voiceTaskTitle = taskTitle
         val stop = CompletableDeferred<Unit>()
         voiceStop = stop
+        val offline = getApplication<Application>().getSystemService(ConnectivityManager::class.java)?.activeNetwork == null
         mutable.update {
             it.copy(voiceCapture = VoiceCapture.Connecting, voicePreview = "", voiceLevel = 0f,
                 voiceStartedAt = null, voiceStoppedAt = null, voiceLimit = limit, voiceWarning = null, notice = null)
         }
         voiceJob = viewModelScope.launch {
             try {
-                val transcript = VoiceTranscription(live).recognize(session, stop, limit,
+                val result = VoiceTranscription(live).recognize(session, stop, limit, offline,
                     onAudioReady = {
                         mutable.update {
                             if (voiceStop === stop && it.voiceCapture == VoiceCapture.Connecting) {
@@ -903,8 +940,12 @@ class WorkspaceViewModel internal constructor(application: Application, private 
                         if (voiceStop === stop) mutable.update { if (it.voiceCapture == VoiceCapture.Recording) it.copy(voiceLevel = level) else it }
                     },
                     onText = { text -> if (voiceStop === stop) mutable.update { it.copy(voicePreview = text) } },
+                    onNetworkFailure = { warning -> if (voiceStop === stop) mutable.update { it.copy(voiceWarning = warning) } },
                 )
-                if (voiceStop === stop) finishVoiceInput(transcript)
+                if (voiceStop === stop) {
+                    voicePendingAudio = result.unsentAudio
+                    finishVoiceInput(result.text, result.warning)
+                }
             } catch (canceled: CancellationException) {
                 throw canceled
             } catch (failure: Exception) {
@@ -954,7 +995,8 @@ class WorkspaceViewModel internal constructor(application: Application, private 
         }
         val state = mutable.value
         val transcript = text.trim().takeVoiceCharacters(state.voiceLimit)
-        if (transcript.isBlank()) {
+        val audio = voicePendingAudio
+        if (transcript.isBlank() && audio == null) {
             discardVoiceInput()
             if (warning != null) notice(warning)
             return
@@ -972,12 +1014,17 @@ class WorkspaceViewModel internal constructor(application: Application, private 
         discardVoiceInput()
         val prefix = voiceDraftPrefix(state.draft)
         val remaining = (VoiceCharacterLimit - prefix.voiceCharacterCount()).coerceAtLeast(0)
-        if (remaining == 0) {
+        if (remaining == 0 && audio == null) {
             notice("草稿已达到 ${VoiceCharacterLimit} 字，请先缩短草稿。")
             return
         }
-        draft(prefix + transcript.takeVoiceCharacters(remaining))
-        if (sendNow) sendDraft(title)
+        val insertedText = transcript.takeVoiceCharacters(remaining)
+        if (insertedText.isNotEmpty()) {
+            draft(prefix + insertedText)
+            persistComposer()
+        }
+        if (audio != null) saveVoiceDraft(VoiceDraftAudio(audio, insertedText))
+        else if (sendNow) sendDraft(title)
         else if (warning != null || destination == VoiceDestination.Send) notice(warning ?: "已放入草稿，可稍后发送。")
     }
 
@@ -988,6 +1035,7 @@ class WorkspaceViewModel internal constructor(application: Application, private 
         voiceStop = null
         voiceInputTarget = null
         voiceDestination = null
+        voicePendingAudio = null
         voiceTaskTitle = ""
         recording?.cancel()
         mutable.update {
@@ -1000,6 +1048,89 @@ class WorkspaceViewModel internal constructor(application: Application, private 
         draft.isBlank() -> ""
         draft.endsWith('\n') -> draft
         else -> "$draft\n"
+    }
+
+    private fun saveVoiceDraft(draft: VoiceDraftAudio) {
+        val session = mutable.value.session ?: return
+        val topic = currentDraftTopic()
+        val epoch = generation
+        voiceDraftWorkTopic = topic
+        mutable.update { it.copy(voiceDraftProcessing = true) }
+        viewModelScope.launch {
+            val saved = CompletableDeferred<Unit>()
+            try {
+                accountCacheWrites.send(AccountCacheWrite(session, { saveVoiceDraft(session, topic, draft) }, saved))
+                saved.await()
+                if (epoch == generation && currentDraftTopic() == topic) {
+                    notice(if (draft.insertedText.isEmpty()) "录音已保存，可联网后重试转写。" else "已保留识别到的文字和录音。")
+                }
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: Exception) { if (epoch == generation) notice("暂时无法保存本机录音。") }
+            finally { finishVoiceDraftWork(session, topic, epoch) }
+        }
+    }
+
+    internal fun retryVoiceDraft() = editVoiceDraft(transcribe = true)
+    internal fun removeVoiceDraft() = editVoiceDraft(transcribe = false)
+
+    private fun editVoiceDraft(transcribe: Boolean) {
+        val state = mutable.value
+        val session = state.session ?: return
+        if (!state.voiceDraftAvailable || state.busy || state.sending || voiceDraftWorkTopic != null) return
+        val topic = currentDraftTopic()
+        val target = currentVoiceInputTarget() ?: return
+        val epoch = generation
+        if (transcribe && getApplication<Application>().getSystemService(ConnectivityManager::class.java)?.activeNetwork == null) {
+            notice("当前没有网络，录音仍保存在草稿里。")
+            return
+        }
+        voiceDraftWorkTopic = topic
+        mutable.update { it.copy(voiceDraftProcessing = true) }
+        voiceDraftRetry = viewModelScope.launch {
+            try {
+                if (transcribe) {
+                    val recorded = withContext(Dispatchers.IO) { storage.loadVoiceDraft(session, topic) } ?: return@launch
+                    val initial = voiceDraftTextBase(state.draft, recorded.insertedText)
+                    val limit = VoiceCharacterLimit - voiceDraftPrefix(initial).voiceCharacterCount()
+                    require(limit > 0) { "输入框已满，请先缩短草稿。" }
+                    val text = VoiceTranscription(live).retry(session, recorded.pcm, limit).trim()
+                    if (target != currentVoiceInputTarget() || topic != currentDraftTopic()) return@launch
+                    check(text.isNotBlank()) { "未识别到语音，录音仍保存在草稿里。" }
+                    val current = mutable.value
+                    val prefix = voiceDraftPrefix(voiceDraftTextBase(current.draft, recorded.insertedText))
+                    val remaining = VoiceCharacterLimit - prefix.voiceCharacterCount()
+                    require(remaining >= text.voiceCharacterCount()) { "输入框空间不足，请缩短草稿后重试。" }
+                    val combined = prefix + text
+                    draft(combined)
+                    persistDeliveryDraft(session, topic, composerDraft(session, topic).copy(text = combined,
+                        attachments = current.attachments, quote = current.quote, taskTitle = current.newTaskTitle))
+                }
+                val removed = CompletableDeferred<Unit>()
+                accountCacheWrites.send(AccountCacheWrite(session, { removeVoiceDraft(session, topic) }, removed))
+                removed.await()
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (error: Exception) {
+                if (epoch == generation && currentDraftTopic() == topic) {
+                    notice(if (error is IllegalArgumentException || error is IllegalStateException) error.message.orEmpty()
+                        else if (transcribe) "暂时无法转写，录音仍保存在草稿里。" else "暂时无法移除录音。")
+                }
+            } finally { finishVoiceDraftWork(session, topic, epoch) }
+        }
+    }
+
+    private fun voiceDraftTextBase(text: String, inserted: String): String = when {
+        inserted.isEmpty() -> text
+        text == inserted -> ""
+        else -> text.removeSuffix("\n$inserted")
+    }
+
+    private fun finishVoiceDraftWork(session: Session, topic: String, epoch: Int) {
+        if (epoch != generation) return
+        voiceDraftWorkTopic = null
+        if (currentDraftTopic() == topic) {
+            mutable.update { it.copy(voiceDraftProcessing = false) }
+            checkVoiceDraft(session, topic)
+        }
     }
     fun removeAttachment(index: Int) {
         mutable.update { it.copy(attachments = it.attachments.filterIndexed { i, _ -> i != index }) }; persistComposer()
@@ -1112,7 +1243,7 @@ class WorkspaceViewModel internal constructor(application: Application, private 
                     beforeId = if (older || current.beforeId == 0L) page.beforeId else current.beforeId,
                     hasMore = if (older || current.beforeId == 0L) hasOlderPage else current.hasMore) }
                 if (messagesChanged || completedThrough != syncedThrough) {
-                    val messages = merged.filter { !it.streaming && (it.sequence <= completedThrough || it.kind == "runtime_plan") }.takeLast(100)
+                    val messages = merged.filter { it.sequence in 1L..completedThrough || it.kind == "runtime_plan" }.takeLast(100)
                     val snapshot = RecentHistory(messages, completedThrough)
                     if (snapshot != recentHistory[topic]) {
                         rememberHistory(topic, snapshot)
@@ -1158,17 +1289,36 @@ class WorkspaceViewModel internal constructor(application: Application, private 
             refreshConversations()
             return
         }
-        val runStatus = (event.optJSONObject("task_status_source") ?: event.optJSONObject("task_status"))
-            ?.let { conversationRunStatus(it) }
+        val aggregateFrame = event.optJSONObject("task_status")
+        val sourceStatus = event.optJSONObject("task_status_source")?.let { conversationRunStatus(it) }
+        val aggregate = aggregateFrame?.let { conversationRunStatus(it) }
+            ?: sourceStatus?.takeIf { !it.isRunning && aggregateFrame?.optString("state") == "idle" }
+        val runStatus = sourceStatus ?: aggregate
+        val previousRun = aggregate?.let { status -> mutable.value.workspace.conversations.find { it.id == status.topic }?.runStatus }
+        if (aggregate != null && (previousRun == null || aggregate.updatedAt >= previousRun.updatedAt) && aggregate != previousRun) {
+            mutable.update { state -> state.copy(workspace = state.workspace.copy(conversations = state.workspace.conversations.map {
+                if (it.id == aggregate.topic) it.copy(active = aggregate.isRunning, runStatus = aggregate) else it
+            })) }
+        }
         runStatus?.let(::receiveRunStatus)
         val data = event.optJSONObject("data")
+        if (data?.optJSONObject("metadata")?.optString("stream_event") == "task_control") return
         val state = mutable.value
         val topic = timelineTopic
-        if (data != null && data.first("topic", "topic_id") == topic && state.page == "chat/$topic" && state.messageTarget == 0L) {
-            val message = chatMessage(data)
+        val dataTopic = data?.first("topic", "topic_id")
+        val staged = stagedTask
+        val showingLive = dataTopic == topic && state.page == "chat/$topic" && state.messageTarget == 0L
+        val message = data?.takeIf { showingLive || staged?.first == dataTopic }?.let { frame ->
+            val decoded = chatMessage(frame)
+            val run = state.workspace.conversations.find { it.id == dataTopic }?.runStatus
+            if (decoded.kind == "stream_delta" && decoded.runId.isBlank() && run?.isRunning == true && run.sourceId == decoded.senderId) {
+                decoded.copy(runId = run.runId)
+            } else decoded
+        }
+        if (message != null && showingLive) {
             timeline.receive(message)
             val repeatedDelta = (message.kind == "stream_delta" || message.streamEvent == "delta") &&
-                state.messages.any { it.streaming && it.streamId == message.streamId }
+                state.messages.any { it.streaming && it.senderId == message.senderId && it.streamId == message.streamId }
             if (!repeatedDelta) {
                 streamingPublishJob?.cancel()
                 streamingPublishJob = null
@@ -1183,8 +1333,9 @@ class WorkspaceViewModel internal constructor(application: Application, private 
                     }
                 }
             }
+        } else if (message != null && staged != null && dataTopic == staged.first) {
+            staged.second.receive(message)
         }
-        val previousRun = runStatus?.let { status -> state.workspace.conversations.find { it.id == status.topic }?.runStatus }
         val runChanged = runStatus != null && (previousRun?.runId != runStatus.runId || previousRun.state != runStatus.state)
         val rosterChanged = event.optJSONObject("pres")?.first("topic", "src")?.startsWith("grp_") == true ||
             event.has("session_fork") || event.optBoolean("conversation_visibility_changed") || runChanged ||
@@ -1200,9 +1351,34 @@ class WorkspaceViewModel internal constructor(application: Application, private 
     }
 
     private fun receiveRunStatus(status: ConversationRunStatus) {
-        val conversation = mutable.value.workspace.conversations.find { it.id == status.topic } ?: return
+        val conversation = mutable.value.workspace.conversations.find { it.id == status.topic }
+        val stop = pendingTaskStop
+        if (status.state in setOf("completed", "cancelled", "failed", "stale", "idle") && stop != null &&
+            stop.topic == status.topic && stop.runId == status.runId && stop.agentId == status.sourceId) {
+            stopJob?.cancel()
+            pendingTaskStop = null
+            mutable.update { it.copy(stoppingTopic = "", awaitingReplyAfter = it.awaitingReplyAfter - status.topic) }
+            if (mutable.value.page == "chat/${status.topic}") {
+                val feedback = when (status.state) {
+                    "cancelled" -> "任务已停止。"
+                    "completed" -> "该轮任务已完成。"
+                    "failed" -> "该轮任务已失败。"
+                    else -> "任务状态已失效，尚未确认停止。"
+                }
+                notice(feedback)
+            }
+        }
+        if (status.state in setOf("completed", "cancelled", "failed", "stale")) {
+            stagedTask?.takeIf { it.first == status.topic }?.second?.finishRunStreams(status.sourceId, status.runId)
+            if (timelineTopic == status.topic && mutable.value.page == "chat/${status.topic}" && mutable.value.messageTarget == 0L) {
+                if (timeline.finishRunStreams(status.sourceId, status.runId)) {
+                    mutable.update { current -> current.withTimeline(status.topic, timeline.messages) }
+                }
+            }
+        }
+        if (conversation == null) return
         val run = Triple(status.topic, status.sourceId, status.runId)
-        if (status.state in setOf("running", "waiting", "queued", "working", "pending")) {
+        if (status.isRunning) {
             observedRunStarts.putIfAbsent(run, status.updatedAt)
             if (observedRunStarts.size > 128) observedRunStarts.remove(observedRunStarts.keys.first())
             return
@@ -1540,6 +1716,7 @@ class WorkspaceViewModel internal constructor(application: Application, private 
                     val groupId = maxOf(created.optJSONObject("group")?.optLong("id") ?: 0, created.optLong("group_id"))
                     check(groupId > 0) { "创建结果未确认，请检查历史任务。" }
                     topic = "grp_$groupId"
+                    stagedTask = topic to MessageTimeline()
                     persistDeliveryDraft(session, topic, snapshot.copy(pendingTaskAgent = "", taskTitle = "", taskCreationId = ""))
                     persistComposer()
                     refreshJob?.cancel()
@@ -1660,7 +1837,12 @@ class WorkspaceViewModel internal constructor(application: Application, private 
                         else -> "发送结果未确认，草稿已保留。刷新对话后可重试，相同内容会沿用发送编号。"
                     })
                 }
-            } finally { if (epoch == generation) mutable.update { it.copy(sending = false, pendingSend = null) } }
+            } finally {
+                if (epoch == generation) {
+                    if (newTask) stagedTask = null
+                    mutable.update { it.copy(sending = false, pendingSend = null) }
+                }
+            }
         }
     }
 
@@ -1753,15 +1935,18 @@ class WorkspaceViewModel internal constructor(application: Application, private 
 
     fun stop() {
         val state = mutable.value
-        if (state.session == null || state.busy || state.preview || !state.page.startsWith("chat/") || state.stoppingTopic.isNotBlank()) return
+        val session = state.session ?: return
+        if (state.preview || !state.conversationRunning || pendingTaskStop != null) return
         val topic = state.page.removePrefix("chat/")
         val conversation = state.workspace.conversations.find { it.id == topic }
-        val run = conversation?.runStatus?.takeIf { it.runId.isNotBlank() }
+        val run = conversation?.runStatus?.takeIf { it.isRunning }
         val agent = run?.sourceId?.takeIf { it.toLongOrNull() != null } ?: conversation?.agentId.orEmpty()
         val expectedRunId = run?.runId.orEmpty()
+        val stop = TaskStop(topic, agent, expectedRunId)
         val epoch = generation
-        mutable.update { it.copy(stoppingTopic = topic) }
-        action { session ->
+        pendingTaskStop = stop
+        mutable.update { it.copy(stoppingTopic = topic, error = null, notice = null) }
+        stopJob = viewModelScope.launch {
             try {
                 if (!channel.stop(topic, agent, expectedRunId)) {
                     val controlId = UUID.randomUUID().toString()
@@ -1783,22 +1968,26 @@ class WorkspaceViewModel internal constructor(application: Application, private 
                 if (epoch == generation) {
                     refreshConversations()
                     if (mutable.value.page == "chat/$topic") loadMessages(quiet = true)
-                    viewModelScope.launch {
-                        delay(12_000)
-                        if (epoch == generation && mutable.value.stoppingTopic == topic) {
-                            mutable.update { it.copy(stoppingTopic = "") }
-                            notice("尚未收到任务停止确认，可查看任务状态后重试。")
-                        }
+                    delay(20_000)
+                    if (pendingTaskStop === stop) {
+                        refreshConversations()
+                        notice("尚未收到任务结束状态，请查看最新进度。")
                     }
                 }
-            } catch (error: Exception) {
-                if (epoch == generation) mutable.update { it.copy(stoppingTopic = "") }
-                if (epoch == generation && error is ApiFailure && error.status == 409) {
-                    refreshConversations()
-                    if (mutable.value.page == "chat/$topic") loadMessages(quiet = true)
-                    throw IllegalStateException("任务运行状态已变更，正在同步最新进度。")
+            } catch (canceled: CancellationException) { throw canceled }
+            catch (error: Exception) {
+                if (epoch == generation && pendingTaskStop === stop) {
+                    if (error is ApiFailure && error.status == 409) {
+                        refreshConversations()
+                        if (mutable.value.page == "chat/$topic") loadMessages(quiet = true)
+                        notice("任务运行状态已变更，正在同步最新进度。")
+                    } else report(error)
                 }
-                throw error
+            } finally {
+                if (epoch == generation && pendingTaskStop === stop) {
+                    pendingTaskStop = null
+                    mutable.update { it.copy(stoppingTopic = "") }
+                }
             }
         }
     }
@@ -1965,7 +2154,10 @@ class WorkspaceViewModel internal constructor(application: Application, private 
     fun clearOfflineData(includeDrafts: Boolean) = action { session ->
         historyJob?.cancel()
         refreshJob?.cancel()
-        if (includeDrafts) draftSaveJob?.cancel()
+        if (includeDrafts) {
+            draftSaveJob?.cancel()
+            voiceDraftRetry?.cancel()
+        }
         libraryResources.clear()
         accountPages.clear()
         recentHistory.clear()
@@ -1984,7 +2176,7 @@ class WorkspaceViewModel internal constructor(application: Application, private 
             moduleDrafts.keys.removeAll { it.startsWith(prefix) }
             moduleQueries.keys.removeAll { it.startsWith(prefix) }
             mutable.update { it.copy(draft = "", attachments = emptyList(), taskCreationUncertain = false,
-                localDataEpoch = it.localDataEpoch + 1) }
+                voiceDraftAvailable = false, localDataEpoch = it.localDataEpoch + 1) }
         }
         notice(if (includeDrafts) "离线缓存和本机草稿已清除。" else "本机缓存已清除。")
     }

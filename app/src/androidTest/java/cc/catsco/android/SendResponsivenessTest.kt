@@ -24,6 +24,8 @@ import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
 import androidx.test.runner.lifecycle.Stage
 import cc.catsco.android.data.AccountStorage
 import cc.catsco.android.data.ApiFailure
+import cc.catsco.android.data.VoiceCapture
+import cc.catsco.android.data.VoiceDestination
 import cc.catsco.android.ui.CatsCoApp
 import cc.catsco.android.ui.CatsCoTheme
 import cc.catsco.android.ui.Composer
@@ -477,6 +479,59 @@ class SendResponsivenessTest {
         }
     }
 
+    @Test fun newConversationKeepsReplyFramesThatArriveBeforeTheSendReceipt() {
+        val receipt = CompletableDeferred<Unit>()
+        response = { path, _ -> when (path) {
+            "/api/groups/create" -> """{"group_id":706}"""
+            "/api/messages/send" -> { receipt.await(); """{"seq_id":1}""" }
+            else -> throw IOException("Unexpected test request")
+        } }
+        show(home = true, renderWorkspace = true, connected = true)
+        compose.runOnIdle { model.draft("测试流式回复"); model.send() }
+        compose.waitUntil(5000) { requests.isNotEmpty() }
+        val receive = WorkspaceViewModel::class.java.getDeclaredMethod("receive", JSONObject::class.java).apply { isAccessible = true }
+        compose.runOnIdle {
+            receive.invoke(model, JSONObject("""{"data":{"topic":"grp_706","from":"usr9","seq":0,"type":"stream_delta","role":"assistant","content":"首批片段","metadata":{"stream_id":"early"}}}"""))
+            receipt.complete(Unit)
+        }
+        compose.waitUntil(5000) { model.state.value.page == "chat/grp_706" && model.state.value.messages.any { it.streaming } }
+        compose.waitUntil(5000) {
+            compose.runOnIdle {
+                val host = ActivityLifecycleMonitorRegistry.getInstance().getActivitiesInStage(Stage.RESUMED)
+                    .filterIsInstance<MessageReviewActivity>().single()
+                host.window.decorView.allViews.filterIsInstance<TextView>().any { it.isShown && it.text.toString() == "首批片段" }
+            }
+        }
+    }
+
+    @Test fun offlineRecordingRemainsInItsComposerAfterReturningToTheConversation() {
+        application.offline = true
+        instrumentation.uiAutomation.grantRuntimePermission(instrumentation.targetContext.packageName, android.Manifest.permission.RECORD_AUDIO)
+        show(home = true)
+        try {
+            compose.runOnIdle {
+                WorkspaceViewModel::class.java.getDeclaredField("active").apply { isAccessible = true }.setBoolean(model, true)
+                assertTrue(model.startVoiceInput(""))
+            }
+            compose.waitUntil(5000) { model.state.value.voiceCapture == VoiceCapture.Recording && model.state.value.voiceWarning != null }
+            Thread.sleep(350)
+            compose.runOnIdle { model.completeVoiceInput(VoiceDestination.Edit) }
+            compose.waitUntil(5000) { model.state.value.voiceDraftAvailable }
+            assertTrue(storage.loadVoiceDraft(session, "new-task")!!.pcm.isNotEmpty())
+            assertNull(storage.loadVoiceDraft(session.copy(userId = "another-user"), "new-task"))
+            assertNull(storage.loadVoiceDraft(session, "grp_706"))
+            compose.onNodeWithText("重试转写").assertIsDisplayed().performClick()
+            compose.waitUntil(5000) { model.state.value.notice?.contains("仍保存在草稿") == true }
+            compose.runOnIdle { model.navigate("settings"); model.navigate("home") }
+            compose.waitUntil(5000) { model.state.value.voiceDraftAvailable }
+            compose.onNodeWithContentDescription("移除本机录音").performClick()
+            compose.waitUntil(5000) { !model.state.value.voiceDraftAvailable }
+            assertFalse(storage.hasVoiceDraft(session, "new-task"))
+        } finally {
+            storage.removeVoiceDraft(session, "new-task")
+        }
+    }
+
     @Test fun projectTaskUsesItsOwnDraftAndIsAssignedBeforeSending() {
         val operations = CopyOnWriteArrayList<String>()
         response = { path, payload ->
@@ -702,8 +757,12 @@ class SendResponsivenessTest {
         val commitStarted = CountDownLatch(1)
         @Volatile var commitGate: CountDownLatch? = null
         @Volatile var mainThreadCommit = false
+        @Volatile var offline = false
 
         init { attachBaseContext(context) }
+
+        override fun getSystemService(name: String): Any? =
+            if (offline && name == Context.CONNECTIVITY_SERVICE) null else super.getSystemService(name)
 
         override fun getSharedPreferences(name: String, mode: Int): SharedPreferences {
             val prefs = context.getSharedPreferences("$prefix.$name", mode)

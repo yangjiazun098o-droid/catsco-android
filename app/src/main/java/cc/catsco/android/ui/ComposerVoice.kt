@@ -214,7 +214,7 @@ internal fun VoiceInputOverlay(
                             Modifier.weight(1f).onGloballyPositioned { if (interactive && !finishing) targets.edit = it.boundsInRoot() }) {
                             onComplete(VoiceDestination.Edit)
                         }
-                        VoiceTarget("发送", canSend && targets.selected == VoiceDestination.Send, canSend, tappable,
+                        VoiceTarget(if (warning == null) "发送" else "存草稿", canSend && targets.selected == VoiceDestination.Send, canSend, tappable,
                             Modifier.weight(1f).onGloballyPositioned {
                                 if (interactive && !finishing) targets.send = if (canSend) it.boundsInRoot() else null
                             }) { onComplete(VoiceDestination.Send) }
