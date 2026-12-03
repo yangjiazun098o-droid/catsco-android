@@ -35,14 +35,16 @@ internal fun AgentReplyBubble(
     loading: Boolean,
     modifier: Modifier = Modifier,
     streamedCharacters: Int = 0,
+    revealingReply: Boolean = false,
     content: @Composable () -> Unit = {},
 ) {
     val streaming = streamedCharacters > 0
+    val showBodyDirectly = streaming || revealingReply
     val phase = remember { Animatable(if (loading) 0f else 1f) }
-    LaunchedEffect(loading, streaming) {
+    LaunchedEffect(loading, showBodyDirectly) {
         when {
             loading -> phase.snapTo(0f)
-            streaming -> phase.snapTo(1f)
+            showBodyDirectly -> phase.snapTo(1f)
             else -> phase.animateTo(1f, tween(155, easing = LinearEasing))
         }
     }
@@ -55,14 +57,14 @@ internal fun AgentReplyBubble(
     ) {
         Layout(content = {
             Box(Modifier.fillMaxWidth().graphicsLayer {
-                alpha = if (streaming) 1f else ((phase.value - .30f) / .62f).coerceIn(0f, 1f)
+                alpha = if (showBodyDirectly) 1f else ((phase.value - .30f) / .62f).coerceIn(0f, 1f)
             }) {
                 content()
                 if (streaming) {
                     ReplyStreamDots(streamedCharacters, Modifier.align(Alignment.BottomEnd).padding(end = 15.dp, bottom = 5.dp))
                 }
             }
-            if (!streaming && showDots) {
+            if (!showBodyDirectly && showDots) {
                 Box(Modifier.size(68.dp, 42.dp).graphicsLayer {
                     alpha = (1f - ((phase.value - .22f) / .40f)).coerceIn(0f, 1f)
                 }, contentAlignment = Alignment.Center) { AgentExchangeDots() }
@@ -72,7 +74,7 @@ internal fun AgentReplyBubble(
             val dots = measurables.getOrNull(1)?.measure(constraints.copy(minWidth = 0, minHeight = 0))
             val smallWidth = 68.dp.roundToPx().coerceAtMost(constraints.maxWidth)
             val smallHeight = 42.dp.roundToPx()
-            val opening = if (streaming) 1f else bubbleOpeningEasing.transform(phase.value)
+            val opening = if (showBodyDirectly) 1f else bubbleOpeningEasing.transform(phase.value)
             val width = constraints.constrainWidth((smallWidth + (body.width - smallWidth) * opening).roundToInt())
             val height = constraints.constrainHeight((smallHeight + (body.height - smallHeight) * opening).roundToInt())
             layout(width, height) {

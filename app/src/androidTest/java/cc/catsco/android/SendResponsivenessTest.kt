@@ -291,6 +291,50 @@ class SendResponsivenessTest {
         }
     }
 
+    @Test fun newlyPolledReplyRevealsInPlaceAndHistoryOpensFullyShown() {
+        val opening = "海边旧书店今天开门很早，店员正在整理橱窗里的几本旧书。"
+        val item = "小猫挑中了最薄的一本。"
+        val history = JSONArray()
+            .put(JSONObject("""{"seq_id":1,"from_uid":"send-test","content":"先看看上一条"}"""))
+            .put(JSONObject("""{"seq_id":2,"from_uid":"9","content":"这是已读的历史回复。"}"""))
+        historyResponse = { JSONObject().put("messages", history).toString() }
+        show(runningConversation = true)
+        compose.waitUntil(5_000) { !model.state.value.loadingMessages && model.state.value.messages.size == 2 }
+        fun visibleText(): List<String> = compose.runOnIdle {
+            val activity = ActivityLifecycleMonitorRegistry.getInstance().getActivitiesInStage(Stage.RESUMED)
+                .filterIsInstance<MessageReviewActivity>().single()
+            activity.window.decorView.allViews.filterIsInstance<TextView>().filter { it.isShown }.map { it.text.toString() }.toList()
+        }
+        compose.waitUntil(5_000) { "这是已读的历史回复。" in visibleText() }
+        assertNull(model.state.value.replyArrival)
+        compose.mainClock.autoAdvance = false
+        try {
+            compose.runOnIdle {
+                history.put(JSONObject("""{"seq_id":3,"from_uid":"send-test","content":"请继续讲故事"}"""))
+                history.put(JSONObject().put("seq_id", 4).put("from_uid", "9").put("content", "**$opening**\n\n- $item"))
+                model.loadMessages(quiet = true)
+            }
+            compose.waitUntil(5_000) { model.state.value.replyArrival?.messageId == 4L }
+            compose.waitUntil(5_000) {
+                compose.mainClock.advanceTimeBy(32)
+                visibleText().any { it.length in 2 until opening.length && opening.startsWith(it) }
+            }
+            assertFalse(item in visibleText())
+            assertFalse(model.state.value.messages.any { it.streaming })
+            compose.mainClock.advanceTimeBy(3_500)
+            compose.waitUntil(5_000) { opening in visibleText() && item in visibleText() }
+            assertNull(model.state.value.replyArrival)
+            compose.runOnIdle { model.showLatestMessages() }
+            compose.waitUntil(5_000) {
+                compose.mainClock.advanceTimeBy(32)
+                opening in visibleText() && item in visibleText()
+            }
+            assertNull(model.state.value.replyArrival)
+        } finally {
+            compose.mainClock.autoAdvance = true
+        }
+    }
+
     @Test fun reconnectBackfillsTheDesktopReplyAndFollowupBetweenHistoryPages() {
         var reconnected = false
         val cursors = mutableListOf<String>()

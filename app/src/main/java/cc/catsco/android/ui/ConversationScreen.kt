@@ -239,6 +239,8 @@ fun ConversationScreen(state: WorkspaceState, model: WorkspaceViewModel, modifie
                         stopping = stopping && turn.key == currentReplyKey,
                         showSentReceipt = turn.messageId == followups?.lastSentMessageId && turn.messageId > 0,
                         overWallpaper = overWallpaper,
+                        replyArrival = state.replyArrival?.takeIf { it.topic == topic && it.messageId == turn.messageId },
+                        onReplyArrivalConsumed = model::consumeReplyArrival,
                     )
             }
         }
@@ -284,7 +286,18 @@ internal fun conversationDisplayTurns(turns: List<MessageTurn>, active: Boolean,
 }
 
 @Composable
-fun MarkdownContent(text: String, attachedImageUrls: Set<String>? = null) {
+internal fun markdownRevealWeights(texts: List<String>): List<Int> {
+    val docs = LocalMarkdownDocuments.current ?: remember { MarkdownDocuments() }
+    return remember(docs, texts) {
+        texts.map { text ->
+            val blocks = docs.cached(text) ?: text.takeIf { it.length < 1200 }?.let(docs::parse)
+            (blocks?.sumOf { it.revealWeight() } ?: text.length).coerceAtLeast(1)
+        }
+    }
+}
+
+@Composable
+fun MarkdownContent(text: String, attachedImageUrls: Set<String>? = null, visibleCharacters: Int = Int.MAX_VALUE) {
     val context = LocalContext.current
     val foreground = markdownForeground().toArgb()
     val link = MaterialTheme.colorScheme.primary.toArgb()
@@ -315,12 +328,13 @@ fun MarkdownContent(text: String, attachedImageUrls: Set<String>? = null) {
     val docs = LocalMarkdownDocuments.current ?: remember { MarkdownDocuments() }
     val ready = remember(docs, text) { docs.cached(text) ?: if (text.length < 1200) docs.parse(text) else null }
     if (ready != null) {
-        MarkdownBlocks(renderer, ready, attachedImageUrls = attachedImageUrls)
+        MarkdownBlocks(renderer, ready, attachedImageUrls = attachedImageUrls, visibleCharacters = visibleCharacters)
     } else {
         val parsed by produceState<List<Node>?>(null, docs, text) {
             value = withContext(Dispatchers.Default) { docs.parse(text) }
         }
-        parsed?.let { MarkdownBlocks(renderer, it, attachedImageUrls = attachedImageUrls) } ?: Spacer(Modifier.height(25.dp))
+        parsed?.let { MarkdownBlocks(renderer, it, attachedImageUrls = attachedImageUrls, visibleCharacters = visibleCharacters) }
+            ?: Spacer(Modifier.height(25.dp))
     }
 }
 
@@ -332,9 +346,16 @@ private fun markdownForeground() = LocalMarkdownForeground.current.takeOrElse {
 }
 
 @Composable
-private fun MarkdownBlocks(renderer: Markwon, blocks: List<Node>, spacing: Dp = 14.dp, attachedImageUrls: Set<String>? = null) {
+private fun MarkdownBlocks(renderer: Markwon, blocks: List<Node>, spacing: Dp = 14.dp, attachedImageUrls: Set<String>? = null,
+    visibleCharacters: Int = Int.MAX_VALUE) {
+    val weights = if (visibleCharacters == Int.MAX_VALUE) null else remember(blocks) { blocks.map { it.revealWeight() } }
     Column(verticalArrangement = Arrangement.spacedBy(spacing)) {
+        var remaining = visibleCharacters
         blocks.forEachIndexed { index, block ->
+            if (remaining <= 0) return@forEachIndexed
+            val weight = weights?.get(index)
+            val show = if (weight == null || remaining >= weight) Int.MAX_VALUE else remaining
+            if (weight != null) remaining -= weight
             if (block is ThematicBreak) {
                 HorizontalDivider(Modifier.padding(vertical = 4.dp), thickness = .7.dp, color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = .35f))
             } else if (block is FencedCodeBlock) {
@@ -342,8 +363,15 @@ private fun MarkdownBlocks(renderer: Markwon, blocks: List<Node>, spacing: Dp = 
             } else if (block is IndentedCodeBlock) {
                 MessageCodeBlock(block.literal.trimEnd(), fontSize = 14.sp)
             } else if (block is BulletList || block is OrderedList) {
+                val entries = remember(block) { block.children() }
+                val entryWeights = if (show == Int.MAX_VALUE) null else remember(entries) { entries.map { it.revealWeight() } }
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    block.children().forEachIndexed { itemIndex, item ->
+                    var itemRemaining = show
+                    entries.forEachIndexed itemLoop@ { itemIndex, item ->
+                        if (itemRemaining <= 0) return@itemLoop
+                        val itemWeight = entryWeights?.get(itemIndex)
+                        val itemShow = if (itemWeight == null || itemRemaining >= itemWeight) Int.MAX_VALUE else itemRemaining
+                        if (itemWeight != null) itemRemaining -= itemWeight
                         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
                             val prefix = if (block is OrderedList) "${block.startNumber + itemIndex}." else "•"
                             Text(
@@ -359,7 +387,9 @@ private fun MarkdownBlocks(renderer: Markwon, blocks: List<Node>, spacing: Dp = 
                                 ),
                             )
                             Box(Modifier.weight(1f)) {
-                                MarkdownBlocks(renderer, item.children(), spacing = 8.dp, attachedImageUrls = attachedImageUrls)
+                                val children = remember(item) { item.children() }
+                                MarkdownBlocks(renderer, children, spacing = 8.dp, attachedImageUrls = attachedImageUrls,
+                                    visibleCharacters = itemShow)
                             }
                         }
                     }
@@ -367,17 +397,17 @@ private fun MarkdownBlocks(renderer: Markwon, blocks: List<Node>, spacing: Dp = 
             } else if (block is TableBlock) {
                 MarkdownTable(renderer, block)
             } else if (block is Paragraph && attachedImageUrls != null && LocalConversationImages.current != null) {
-                MarkdownImageParagraph(renderer, block, attachedImageUrls)
+                MarkdownImageParagraph(renderer, block, attachedImageUrls, show)
             } else {
                 val headingSpacing = if (block is Heading && index > 0) Modifier.padding(top = 9.dp, bottom = 2.dp) else Modifier
-                MarkdownText(renderer, block, Modifier.fillMaxWidth().then(headingSpacing))
+                MarkdownText(renderer, block, Modifier.fillMaxWidth().then(headingSpacing), show)
             }
         }
     }
 }
 
 @Composable
-private fun MarkdownImageParagraph(renderer: Markwon, block: Paragraph, attachedImageUrls: Set<String>) {
+private fun MarkdownImageParagraph(renderer: Markwon, block: Paragraph, attachedImageUrls: Set<String>, visibleCharacters: Int) {
     val images = checkNotNull(LocalConversationImages.current)
     val children = remember(block) { block.children() }
     val inlineImages = children.filterIsInstance<MarkdownImage>().distinctBy { it.destination }
@@ -390,12 +420,14 @@ private fun MarkdownImageParagraph(renderer: Markwon, block: Paragraph, attached
     }
     val imageOnly = inlineImages.isNotEmpty() && children.all { it is MarkdownImage || it is SoftLineBreak || it is HardLineBreak }
     val allImagesRepresented = previews.size + inlineImages.count { it.destination in attachedImageUrls } == inlineImages.size
-    if (!imageOnly || !allImagesRepresented) MarkdownText(renderer, block, Modifier.fillMaxWidth())
-    previews.forEach { (file, request) ->
-        MessageImageThumbnail(
-            file, request, enabled = images.previewEnabled, onPreview = images.onPreview,
-            error = images.attachmentFailure?.takeIf { it.first == file.url }?.second,
-        )
+    if (!imageOnly || !allImagesRepresented) MarkdownText(renderer, block, Modifier.fillMaxWidth(), visibleCharacters)
+    if (visibleCharacters == Int.MAX_VALUE) {
+        previews.forEach { (file, request) ->
+            MessageImageThumbnail(
+                file, request, enabled = images.previewEnabled, onPreview = images.onPreview,
+                error = images.attachmentFailure?.takeIf { it.first == file.url }?.second,
+            )
+        }
     }
 }
 
@@ -470,6 +502,13 @@ private fun Node.plainText(): String = when (this) {
     else -> children().joinToString("") { it.plainText() }
 }
 
+private fun Node.revealWeight(): Int = when (this) {
+    is MarkdownLiteral -> literal.length
+    is Code -> literal.length
+    is SoftLineBreak, is HardLineBreak -> 1
+    else -> children().sumOf { it.revealWeight() }.coerceAtLeast(1)
+}
+
 private val searchSnippetParser = org.commonmark.parser.Parser.builder().build()
 
 internal fun searchSnippetText(text: String): String = searchSnippetParser.parse(text).children()
@@ -484,7 +523,7 @@ private fun Node.children(): List<Node> = buildList {
 }
 
 @Composable
-private fun MarkdownText(renderer: Markwon, node: Node, modifier: Modifier) {
+private fun MarkdownText(renderer: Markwon, node: Node, modifier: Modifier, visibleCharacters: Int = Int.MAX_VALUE) {
     val context = LocalContext.current
     val styled = remember(renderer, node, context) {
         val rendered = if (node is TableCell) android.text.SpannableStringBuilder().apply {
@@ -493,6 +532,21 @@ private fun MarkdownText(renderer: Markwon, node: Node, modifier: Modifier) {
         readableMessageSpans(rendered.trim(), context)
     }
     val color = markdownForeground().toArgb()
+    val shown = if (visibleCharacters >= styled.length) styled else {
+        val graphemes = remember(styled) {
+            android.icu.text.BreakIterator.getCharacterInstance(java.util.Locale.ROOT).apply { setText(styled.toString()) }
+        }
+        remember(styled, visibleCharacters, color) {
+            val end = if (graphemes.isBoundary(visibleCharacters)) visibleCharacters else graphemes.preceding(visibleCharacters)
+            val start = if (end > 0) graphemes.preceding(end).coerceAtLeast(0) else 0
+            android.text.SpannableStringBuilder(styled, 0, end.coerceAtLeast(0)).apply {
+                if (end > start) {
+                    val softened = (color and 0x00ffffff) or (((color ushr 24) * 2 / 3) shl 24)
+                    setSpan(android.text.style.ForegroundColorSpan(softened), start, end, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                }
+            }
+        }
+    }
     val linkColor = MaterialTheme.colorScheme.primary.toArgb()
     val lineHeight = with(LocalDensity.current) { (if (node is TableCell) 22.sp else 25.sp).roundToPx() }
     val openSidebar = if (node is TableCell) null else LocalOpenSidebar.current
@@ -512,11 +566,11 @@ private fun MarkdownText(renderer: Markwon, node: Node, modifier: Modifier) {
             view.setLinkTextColor(linkColor)
             androidx.core.widget.TextViewCompat.setLineHeight(view, lineHeight)
             view.typeface = if (node is TableCell && node.isHeader) CatsCoFonts.bold(view.context) else CatsCoFonts.regular(view.context)
-            if (view.tag !== styled) {
-                val content = android.text.SpannableStringBuilder(styled)
-                android.text.util.Linkify.addLinks(content, android.text.util.Linkify.WEB_URLS)
+            if (view.tag !== shown) {
+                val content = android.text.SpannableStringBuilder(shown)
+                if (shown === styled) android.text.util.Linkify.addLinks(content, android.text.util.Linkify.WEB_URLS)
                 view.text = content
-                view.tag = styled
+                view.tag = shown
             }
         },
     )

@@ -56,6 +56,7 @@ private data class AccountCacheWrite(
 )
 
 data class PendingSend(val page: String, val draft: ComposerDraft, val clientId: String = "")
+data class ReplyArrival(val topic: String, val messageId: Long, val receivedAt: Long, val textParts: Int)
 
 data class WorkspaceState(
     val session: Session? = null,
@@ -110,6 +111,7 @@ data class WorkspaceState(
     val newTaskProjectId: String = "",
     val newTaskTitle: String = "",
     val awaitingReplyAfter: Map<String, Long> = emptyMap(),
+    val replyArrival: ReplyArrival? = null,
     val conversationFollowups: Map<String, ConversationFollowups> = emptyMap(),
     val restoringSession: Boolean = false,
     val savedAccounts: List<SavedAccount> = emptyList(),
@@ -728,8 +730,11 @@ class WorkspaceViewModel internal constructor(application: Application, private 
                 employeeId = if (restoreTaskEmployee) it.workspace.employees.defaultTaskEmployeeId(lastTaskEmployeeId) else it.employeeId,
                 modelPickerRequested = modelPickerRequested,
                 resource = cachedResource ?: ResourceState(loading = libraryPage, query = query), error = null, notice = null,
-                openUrl = null, messageTarget = 0, loadingMessages = false, loadingOlderMessages = false, olderMessagesFailed = false)
-            if (confirmedMessage == null) destination else destination.withTimeline(confirmedTopic, timeline.messages)
+                openUrl = null, messageTarget = 0, loadingMessages = false, loadingOlderMessages = false,
+                olderMessagesFailed = false, replyArrival = null)
+            if (confirmedMessage == null) destination else destination.withTimeline(
+                confirmedTopic, timeline.messages, revealAfter = confirmedMessage.sequence,
+            )
                 .copy(loadingMessages = false, beforeId = 0, hasMore = false)
         }
         if (page == "home" || page.startsWith("chat/")) restoreComposer(currentDraftTopic())
@@ -847,7 +852,7 @@ class WorkspaceViewModel internal constructor(application: Application, private 
         if (target <= 0 || mutable.value.page != "chat/$topic") return
         historyJob?.cancel()
         timeline = MessageTimeline()
-        mutable.update { it.copy(messageTarget = target, messages = emptyList(), hasMore = false, beforeId = 0) }
+        mutable.update { it.copy(messageTarget = target, messages = emptyList(), hasMore = false, beforeId = 0, replyArrival = null) }
         loadSearchContext()
     }
 
@@ -882,7 +887,7 @@ class WorkspaceViewModel internal constructor(application: Application, private 
     fun showLatestMessages() {
         historyJob?.cancel()
         timeline = MessageTimeline()
-        mutable.update { it.copy(messageTarget = 0, messages = emptyList(), beforeId = 0, hasMore = false, error = null) }
+        mutable.update { it.copy(messageTarget = 0, messages = emptyList(), beforeId = 0, hasMore = false, error = null, replyArrival = null) }
         loadMessages()
     }
     fun draft(text: String) {
@@ -1239,9 +1244,13 @@ class WorkspaceViewModel internal constructor(application: Application, private 
                 val messagesChanged = merged != mutable.value.messages
                 val completedThrough = requestedTimeline.historySyncedThrough
                 val hasOlderPage = page.beforeId > 0 && (!older || page.beforeId < state.beforeId) && page.hasMore
-                mutable.update { current -> current.withTimeline(topic, merged).copy(
-                    beforeId = if (older || current.beforeId == 0L) page.beforeId else current.beforeId,
-                    hasMore = if (older || current.beforeId == 0L) hasOlderPage else current.hasMore) }
+                mutable.update { current ->
+                    val revealAfter = if (active && quiet && !older && !restoreCache &&
+                        (syncedThrough > 0 || topic in current.awaitingReplyAfter)) current.latestMessageSequence() else null
+                    current.withTimeline(topic, merged, revealAfter).copy(
+                        beforeId = if (older || current.beforeId == 0L) page.beforeId else current.beforeId,
+                        hasMore = if (older || current.beforeId == 0L) hasOlderPage else current.hasMore)
+                }
                 if (messagesChanged || completedThrough != syncedThrough) {
                     val messages = merged.filter { it.sequence in 1L..completedThrough || it.kind == "runtime_plan" }.takeLast(100)
                     val snapshot = RecentHistory(messages, completedThrough)
@@ -1325,7 +1334,10 @@ class WorkspaceViewModel internal constructor(application: Application, private 
             if (publishedStream == null) {
                 streamingPublishJob?.cancel()
                 streamingPublishJob = null
-                mutable.update { it.withTimeline(topic, timeline.messages) }
+                mutable.update { current ->
+                    val revealAfter = if (active && message.sequence > 0) current.latestMessageSequence() else null
+                    current.withTimeline(topic, timeline.messages, revealAfter)
+                }
             } else if (streamingPublishJob?.isActive != true) {
                 val liveTimeline = timeline
                 // A longer bubble takes more work to lay out. Keep the first and final frames immediate.
@@ -1520,14 +1532,43 @@ class WorkspaceViewModel internal constructor(application: Application, private 
         }
     }
 
-    private fun WorkspaceState.withTimeline(topic: String, updatedMessages: List<ChatMessage>): WorkspaceState {
+    private fun WorkspaceState.latestMessageSequence() =
+        messages.lastOrNull { it.sequence > 0 && it.kind != "runtime_plan" }?.sequence ?: 0L
+
+    private fun WorkspaceState.withTimeline(
+        topic: String,
+        updatedMessages: List<ChatMessage>,
+        revealAfter: Long? = null,
+    ): WorkspaceState {
         val after = awaitingReplyAfter[topic]
         val agent = workspace.conversations.find { it.id == topic }?.agentId
         val replyStarted = after != null && updatedMessages.any { message ->
             message.senderId == agent && ((message.streaming && message.text.isNotBlank()) ||
                 message.sequence > after || message.afterSequence >= after)
         }
-        return copy(messages = updatedMessages, awaitingReplyAfter = if (replyStarted) awaitingReplyAfter - topic else awaitingReplyAfter)
+        val fresh = revealAfter?.let { boundary ->
+            updatedMessages.lastOrNull { incoming ->
+                incoming.sequence > boundary && incoming.senderId.isNotBlank() && incoming.senderId != session?.userId &&
+                    incoming.kind == "text" && incoming.text.isNotBlank() &&
+                    (incoming.senderId == agent || workspace.employees.any { it.id == incoming.senderId } ||
+                        runCatching { JSONObject(incoming.raw).optString("role") == "assistant" }.getOrDefault(false)) &&
+                    (incoming.streamId.isEmpty() || messages.none {
+                        it.sequence == 0L && it.senderId == incoming.senderId && it.streamId == incoming.streamId && it.text.isNotBlank()
+                    })
+            }
+        }
+        val arrival = fresh?.let { message ->
+            val textParts = message.blocks.count { block ->
+                runCatching { JSONObject(block).optString("type") == "text" }.getOrDefault(false)
+            }.coerceAtLeast(1)
+            ReplyArrival(topic, message.sequence, SystemClock.elapsedRealtime(), textParts)
+        } ?: replyArrival
+        return copy(messages = updatedMessages, replyArrival = arrival,
+            awaitingReplyAfter = if (replyStarted) awaitingReplyAfter - topic else awaitingReplyAfter)
+    }
+
+    internal fun consumeReplyArrival(arrival: ReplyArrival) {
+        mutable.update { if (it.replyArrival == arrival) it.copy(replyArrival = null) else it }
     }
 
     private fun awaitAgentReply(topic: String, sequence: Long) {

@@ -55,6 +55,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.IntOffset
 import cc.catsco.android.R
+import cc.catsco.android.ReplyArrival
 import cc.catsco.android.data.*
 import cc.catsco.core.Attachment
 import cc.catsco.core.MessageQuote
@@ -75,6 +76,8 @@ fun MessageTurnContent(
     showSentReceipt: Boolean = false,
     attachmentFailure: Pair<String, String>? = null,
     overWallpaper: Boolean = false,
+    replyArrival: ReplyArrival? = null,
+    onReplyArrivalConsumed: (ReplyArrival) -> Unit = {},
 ) {
     if (mine) {
         Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End) {
@@ -108,6 +111,13 @@ fun MessageTurnContent(
     }
     val activity = agentActivityLabel(turn, active, stopping)
     val loadingReply = activity != null && activity != "正在停止" && turn.text.isEmpty()
+    val arrival = replyArrival?.takeIf {
+        turn.assistant && !turn.streaming && !stopping && turn.executionState !in setOf("failed", "cancelled", "stopped")
+    }
+    val reveal = remember(arrival) {
+        arrival?.takeIf { android.animation.ValueAnimator.areAnimatorsEnabled() &&
+            android.os.SystemClock.elapsedRealtime() - it.receivedAt < 6_000 }
+    }
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         if (senderName.isNotBlank() || activity != null) AgentMessageHeader(senderName.ifBlank { "Agent" }, activity)
         turn.progress.forEach { MessageReplyBody(listOf(it)) }
@@ -116,10 +126,10 @@ fun MessageTurnContent(
         if (turn.text.isNotEmpty() || loadingReply) {
             val streamedCharacters = if (turn.streaming) turn.text.sumOf { it.length } else 0
             val reply: @Composable (Modifier) -> Unit = { modifier ->
-                AgentReplyBubble(loadingReply, modifier, streamedCharacters = streamedCharacters) {
+                AgentReplyBubble(loadingReply, modifier, streamedCharacters = streamedCharacters, revealingReply = reveal != null) {
                     if (turn.text.isNotEmpty()) {
                         val attachedUrls = remember(turn.files) { turn.files.mapTo(mutableSetOf()) { it.url } }
-                        MessageReplyContent(turn.text, attachedUrls)
+                        MessageReplyContent(turn.text, attachedUrls, reveal, onReplyArrivalConsumed)
                     }
                 }
             }
@@ -147,10 +157,50 @@ private fun MessageReplyBody(paragraphs: List<String>, modifier: Modifier = Modi
 }
 
 @Composable
-private fun MessageReplyContent(paragraphs: List<String>, attachedUrls: Set<String> = emptySet()) {
+private fun MessageReplyContent(
+    paragraphs: List<String>,
+    attachedUrls: Set<String> = emptySet(),
+    arrival: ReplyArrival? = null,
+    onArrivalConsumed: (ReplyArrival) -> Unit = {},
+) {
+    val firstNewPart = if (arrival == null) 0 else (paragraphs.size - arrival.textParts).coerceAtLeast(0)
+    val weights = if (arrival == null) null else markdownRevealWeights(paragraphs.drop(firstNewPart))
+    var revealed by remember(arrival) { mutableIntStateOf(if (arrival == null) Int.MAX_VALUE else 2) }
+    val onConsumed by rememberUpdatedState(onArrivalConsumed)
+    DisposableEffect(arrival) {
+        onDispose { if (arrival != null) onConsumed(arrival) }
+    }
+    LaunchedEffect(arrival, weights) {
+        if (arrival == null || weights == null) return@LaunchedEffect
+        val length = weights.sum()
+        var lastFrame = withFrameNanos { it }
+        var credit = 0.0
+        while (revealed < length) {
+            val frame = withFrameNanos { it }
+            if (frame - lastFrame < 32_000_000) continue
+            val elapsed = (frame - lastFrame).coerceAtMost(64_000_000) / 1_000_000_000.0
+            lastFrame = frame
+            // Match the desktop pace for short replies, with a bounded catch-up for long ones.
+            val rate = (24.0 + (length - revealed - 100).coerceAtLeast(0) / 5.0).coerceAtMost(120.0)
+            credit += elapsed * rate
+            val step = credit.toInt()
+            if (step > 0) {
+                credit -= step
+                revealed = (revealed + step).coerceAtMost(length)
+            }
+        }
+        onConsumed(arrival)
+    }
     CompositionLocalProvider(LocalMarkdownForeground provides conversationBubbleTextColor(mine = false)) {
         Column(Modifier.padding(horizontal = 15.dp, vertical = 14.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-            paragraphs.forEach { MarkdownContent(it, attachedImageUrls = attachedUrls) }
+            var remaining = revealed
+            paragraphs.forEachIndexed { index, paragraph ->
+                if (index >= firstNewPart && remaining <= 0) return@forEachIndexed
+                val weight = weights?.getOrNull(index - firstNewPart)
+                val count = if (weight == null || remaining >= weight) Int.MAX_VALUE else remaining
+                if (weight != null) remaining -= weight
+                MarkdownContent(paragraph, attachedImageUrls = attachedUrls, visibleCharacters = count)
+            }
         }
     }
 }
