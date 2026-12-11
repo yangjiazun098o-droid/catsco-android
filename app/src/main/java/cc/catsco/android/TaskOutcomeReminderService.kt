@@ -23,6 +23,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 internal const val openTaskNotices = "cc.catsco.android.OPEN_TASK_NOTICES"
+internal const val taskNoticeKeyExtra = "cc.catsco.android.TASK_NOTICE_KEY"
 private const val jobId = 23011
 private const val channelId = "task-outcomes"
 
@@ -83,40 +84,55 @@ class TaskOutcomeReminderService : JobService() {
         val delivered = (0 until (previous?.length() ?: 0)).map { previous!!.getString(it) }.toMutableSet()
         val inApp = inbox.items.mapTo(mutableSetOf()) { it.key }
         val notices = linkedMapOf<String, WorkspaceNotification>()
+        val conversations = repository.conversations(session)
+        val byTopic = conversations.associateBy { it.id }
+        fun rememberOutcome(item: WorkspaceNotification) {
+            if (item.key !in delivered && item.key !in inApp) notices[item.key] = item
+        }
         try {
-            val conversations = storage.workspace(session).conversations.associateBy { it.id }
             do {
                 val page = repository.taskOutcomes(session, cursor)
                 for (status in page.statuses) {
-                    // The authenticated ledger has already applied the current mute preference.
-                    val task = Conversation(status.topic, conversations[status.topic]?.name ?: "任务")
+                    val task = byTopic[status.topic] ?: Conversation(status.topic, "任务", notificationsMuted = true)
                     val item = runNotification(status, task, 0) ?: continue
-                    if (item.key !in delivered && item.key !in inApp) notices[item.key] = item
+                    rememberOutcome(item)
                 }
                 cursor = page.next
             } while (page.hasMore && notices.size < 100)
         } catch (error: ApiFailure) {
             if (error.status !in setOf(404, 405, 501)) throw error
-            for (conversation in repository.conversations(session)) {
+            for (conversation in conversations.filterNot { it.notificationsMuted }) {
                 val status = conversation.runStatus ?: continue
-                if (status.updatedAt * 1000 < cursor.micros) continue
-                val item = runNotification(status, conversation, 0) ?: continue
-                if (item.key !in delivered && item.key !in inApp) notices[item.key] = item
+                if (status.updatedAt * 1000 >= cursor.micros) {
+                    runNotification(status, conversation, 0)?.let(::rememberOutcome)
+                }
+            }
+        }
+        // Some servers filter muted runs out of the outcome feed. Archive the latest
+        // known terminal result from each muted conversation without a system alert.
+        for (conversation in conversations.filter { it.notificationsMuted }) {
+            val status = conversation.runStatus ?: continue
+            if (status.updatedAt * 1000 >= after) {
+                runNotification(status, conversation, 0)?.let(::rememberOutcome)
             }
         }
         currentCoroutineContext().ensureActive()
         if (notices.isEmpty() || vault.read()?.let { it.userId == session.userId && it.server == session.server && it.token == session.token } != true) return
         storage.saveBackgroundNotices(session, notices.values.toList())
+        val announceable = notices.values.filter { it.canAnnounce(null) }
+        val target = announceable.singleOrNull()
         val intent = Intent(this, MainActivity::class.java).setAction(openTaskNotices)
             .putExtra("server", session.server.value).putExtra("account", session.userId)
+            .putExtra(taskNoticeKeyExtra, target?.key)
             .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
         val open = PendingIntent.getActivity(this, jobId, intent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         val notification = Notification.Builder(this, channelId).setSmallIcon(R.drawable.e_notifications)
-            .setContentTitle("任务有新动态").setContentText("打开 CatsCo 查看任务通知")
+            .setContentTitle(target?.kind?.label ?: "任务有新动态")
+            .setContentText(if (target == null) "打开 CatsCo 查看任务通知" else "打开 CatsCo 查看结果")
             .setVisibility(Notification.VISIBILITY_PRIVATE).setContentIntent(open).setAutoCancel(true).setOnlyAlertOnce(true).build()
         currentCoroutineContext().ensureActive()
         if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) return
-        manager.notify(channelId, jobId, notification)
+        if (announceable.isNotEmpty()) manager.notify(channelId, jobId, notification)
         delivered.addAll(notices.keys)
         storage.write(session, "system-task-notices", JSONObject().put("micros", cursor.micros).put("id", cursor.id)
             .put("keys", JSONArray(delivered.toList().takeLast(200))).toString())

@@ -7,6 +7,8 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.gestures.animateScrollBy
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.background
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -18,10 +20,17 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.Dp
+import cc.catsco.android.ConversationReadingPosition
 import cc.catsco.android.data.MessageTurn
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
@@ -42,6 +51,8 @@ internal fun ConversationTimeline(
     olderLoadFailed: Boolean = false,
     localSendRevision: Long = 0,
     onMessagesBehindHeader: ((Boolean) -> Unit)? = null,
+    readingPosition: ConversationReadingPosition? = null,
+    onReadingPositionChanged: ((Long, Int) -> Unit)? = null,
     content: @Composable (MessageTurn) -> Unit,
 ) {
     key(topic) {
@@ -59,7 +70,7 @@ internal fun ConversationTimeline(
                 }.collectLatest { reportHeaderOverlap?.invoke(it) }
             }
         }
-        var following by rememberSaveable { mutableStateOf(true) }
+        var following by rememberSaveable { mutableStateOf(targetMessageId == 0L && readingPosition == null) }
         var userScrolling by remember { mutableStateOf(false) }
         var previousLocalSend by rememberSaveable { mutableLongStateOf(localSendRevision) }
         val atLatest by remember { derivedStateOf { !list.canScrollForward } }
@@ -69,12 +80,42 @@ internal fun ConversationTimeline(
         val canLoadOlder by rememberUpdatedState(hasMore && !loading && !loadingOlder && !olderLoadFailed &&
             targetMessageId == 0L && turns.isNotEmpty())
         val loadOlder by rememberUpdatedState(onLoadOlder)
+        var touchActive by remember { mutableStateOf(false) }
+        var requestedOnTouch by remember { mutableStateOf(false) }
+        val olderPageScroll = remember(list) {
+            object : NestedScrollConnection {
+                override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
+                    if (source == NestedScrollSource.UserInput && touchActive && !requestedOnTouch &&
+                        consumed.y + available.y > 0f && nearOldest && canLoadOlder) {
+                        requestedOnTouch = true
+                        following = false
+                        loadOlder()
+                    }
+                    return Offset.Zero
+                }
+            }
+        }
         var locatedTarget by rememberSaveable { mutableLongStateOf(0) }
         var priorTarget by rememberSaveable { mutableLongStateOf(0) }
         var highlightedKey by remember { mutableStateOf<String?>(null) }
         val scope = rememberCoroutineScope()
         var returningToLatest by remember { mutableStateOf(false) }
         val highlightColor = MaterialTheme.colorScheme.primary
+        val reportReadingPosition by rememberUpdatedState(onReadingPositionChanged)
+        val currentTurns by rememberUpdatedState(turns)
+        val inContext by rememberUpdatedState(targetMessageId > 0)
+        var restoredAnchor by rememberSaveable { mutableLongStateOf(0L) }
+
+        if (readingPosition != null && restoredAnchor != readingPosition.messageId && targetMessageId == 0L) {
+            LaunchedEffect(readingPosition, turns) {
+                val index = turns.indexOfFirst { it.messageId == readingPosition.messageId || readingPosition.messageId in it.sourceMessageIds }
+                if (index >= 0) {
+                    following = false
+                    list.requestScrollToItem(index, readingPosition.offset)
+                    restoredAnchor = readingPosition.messageId
+                }
+            }
+        }
 
         LaunchedEffect(targetMessageId) {
             if (targetMessageId == 0L && priorTarget > 0) {
@@ -90,7 +131,7 @@ internal fun ConversationTimeline(
             following = false
             val index = turns.indexOfFirst { it.messageId == targetMessageId || targetMessageId in it.sourceMessageIds }
             if (index >= 0) {
-                list.scrollToItem(index)
+                list.scrollToItem(index, readingPosition?.takeIf { it.messageId == targetMessageId }?.offset ?: 0)
                 locatedTarget = targetMessageId
                 highlightedKey = turns[index].key
             }
@@ -100,7 +141,10 @@ internal fun ConversationTimeline(
         }
 
         LaunchedEffect(localSendRevision) {
-            if (targetMessageId == 0L && localSendRevision > previousLocalSend) following = true
+            if (targetMessageId == 0L && localSendRevision > previousLocalSend) {
+                following = true
+                reportReadingPosition?.invoke(0, 0)
+            }
             previousLocalSend = localSendRevision
         }
         LaunchedEffect(list) {
@@ -116,12 +160,14 @@ internal fun ConversationTimeline(
                 if (!scrolling && userScrolling) {
                     following = !list.canScrollForward
                     userScrolling = false
+                    if (!inContext) {
+                        val anchor = currentTurns.getOrNull(list.firstVisibleItemIndex)
+                        val id = anchor?.messageId?.takeIf { it > 0 } ?: anchor?.sourceMessageIds?.firstOrNull()
+                        if (following) reportReadingPosition?.invoke(0, 0)
+                        else if (id != null) reportReadingPosition?.invoke(id, list.firstVisibleItemScrollOffset)
+                    }
                 }
             }
-        }
-        LaunchedEffect(list) {
-            snapshotFlow { canLoadOlder && nearOldest && (!following || (!list.canScrollForward && !list.canScrollBackward)) }
-                .collect { shouldLoad -> if (shouldLoad) loadOlder() }
         }
         LaunchedEffect(list, bottomMarkerPx, smoothFollowLimit) {
             snapshotFlow {
@@ -151,7 +197,21 @@ internal fun ConversationTimeline(
         Box(modifier) {
             LazyColumn(
                 state = list,
-                modifier = Modifier.fillMaxSize().testTag("conversation_timeline"),
+                modifier = Modifier.fillMaxSize().testTag("conversation_timeline").nestedScroll(olderPageScroll)
+                    .pointerInput(list) {
+                        awaitEachGesture {
+                            awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                            touchActive = true
+                            requestedOnTouch = false
+                            try {
+                                do {
+                                    val event = awaitPointerEvent(PointerEventPass.Final)
+                                } while (event.changes.any { it.pressed })
+                            } finally {
+                                touchActive = false
+                            }
+                        }
+                    },
                 contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = topContentPadding + topGap, bottom = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(22.dp),
             ) {
@@ -166,7 +226,8 @@ internal fun ConversationTimeline(
                 }
                 item(key = "bottom") { Spacer(Modifier.height(1.dp)) }
             }
-            if (nearOldest && (loadingOlder || olderLoadFailed)) {
+            val canTapLoadOlder = canLoadOlder && !list.canScrollBackward
+            if (nearOldest && (loadingOlder || olderLoadFailed || canTapLoadOlder)) {
                 Surface(
                     modifier = Modifier.align(Alignment.TopCenter).padding(top = topContentPadding + 8.dp),
                     shape = RoundedCornerShape(24.dp),
@@ -175,7 +236,13 @@ internal fun ConversationTimeline(
                 ) {
                     if (loadingOlder) Text("正在加载更早的消息…", Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
                         style = MaterialTheme.typography.labelMedium)
-                    else TextButton(onClick = onLoadOlder, enabled = !loading) { Text("加载失败，点此重试") }
+                    else TextButton(
+                        onClick = {
+                            following = false
+                            onLoadOlder()
+                        },
+                        enabled = !loading,
+                    ) { Text(if (olderLoadFailed) "加载失败，点此重试" else "加载更早消息") }
                 }
             }
             AnimatedVisibility(
@@ -199,6 +266,7 @@ internal fun ConversationTimeline(
                                     if (destination >= 0) {
                                         if (nearby) list.animateScrollToItem(destination) else list.scrollToItem(destination)
                                         following = true
+                                        reportReadingPosition?.invoke(0, 0)
                                     }
                                 } finally {
                                     returningToLatest = false

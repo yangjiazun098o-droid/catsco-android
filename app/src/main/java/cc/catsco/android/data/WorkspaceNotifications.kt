@@ -62,7 +62,6 @@ private val quotaErrorPattern = Regex(
 )
 
 internal fun runNotification(status: ConversationRunStatus, conversation: Conversation, startedAt: Long): WorkspaceNotification? {
-    if (conversation.notificationsMuted) return null
     val kind = when (status.state) {
         "completed" -> WorkspaceNotificationKind.Completed
         "failed" -> if (quotaErrorPattern.containsMatchIn(status.error)) WorkspaceNotificationKind.Quota else WorkspaceNotificationKind.Failed
@@ -79,12 +78,15 @@ internal fun runNotification(status: ConversationRunStatus, conversation: Conver
         title = if (kind == WorkspaceNotificationKind.Quota) "模型额度不足" else conversation.name,
         detail = detail.ifBlank { fallback }.take(540), time = notificationTime(status.updatedAt), reply = "",
         key = "run:${status.topic}:${status.sourceId}:${status.runId}", sourceId = status.sourceId.ifBlank { conversation.agentId },
-        startedAt = startedAt, finishedAt = status.updatedAt, runId = status.runId,
+        startedAt = startedAt, finishedAt = status.updatedAt, runId = status.runId, silent = conversation.notificationsMuted,
     )
 }
 
-internal fun replyForNotification(notice: WorkspaceNotification, result: JSONObject): String? {
-    if (notice.sourceId.isBlank()) return null
+internal fun WorkspaceNotification.canAnnounce(visiblePage: String?) =
+    !silent && visiblePage != "chat/$topic"
+
+internal fun notificationReplyMessages(notice: WorkspaceNotification, result: JSONObject): List<cc.catsco.core.ChatMessage> {
+    if (notice.sourceId.isBlank()) return emptyList()
     val confirmed = mutableListOf<cc.catsco.core.ChatMessage>()
     val untagged = mutableListOf<cc.catsco.core.ChatMessage>()
     for (raw in result.objects("messages")) {
@@ -101,8 +103,11 @@ internal fun replyForNotification(notice: WorkspaceNotification, result: JSONObj
         val receivedAt = notificationTimestamp(raw.optString("created_at"))
         if (notice.startedAt > 0 && receivedAt in notice.startedAt..notice.finishedAt) untagged += message
     }
-    return confirmed.ifEmpty { untagged }.asSequence()
-        .sortedBy { it.sequence }
+    return confirmed.ifEmpty { untagged }.sortedBy { it.sequence }
+}
+
+internal fun replyForNotification(notice: WorkspaceNotification, result: JSONObject): String? =
+    notificationReplyMessages(notice, result).asSequence()
         .map { message ->
             if (message.blocks.isEmpty()) message.text else message.blocks
                 .mapNotNull { runCatching { JSONObject(it) }.getOrNull() }
@@ -112,7 +117,6 @@ internal fun replyForNotification(notice: WorkspaceNotification, result: JSONObj
         .filter { it.isNotBlank() }
         .joinToString("\n\n")
         .take(8_000).ifBlank { null }
-}
 
 internal fun AccountStorage.loadNotificationInbox(session: Session, now: Long, includeBackground: Boolean = true): WorkspaceNotificationInbox {
     val raw = read(session, "notifications")
@@ -143,6 +147,7 @@ private fun decodeNotices(records: JSONArray?) = records?.objects().orEmpty().ma
         record.optString("topic"), kind, record.optString("title"), record.optString("detail"),
         notificationTime(time), "", record.optBoolean("unread"), record.optString("key"),
         record.optString("sourceId"), time, record.optLong("startedAt"), record.optString("runId"),
+        silent = record.optBoolean("silent"),
     )
 }
 
@@ -153,5 +158,5 @@ internal fun AccountStorage.saveNotificationInbox(session: Session, inbox: Works
 private fun encodeNotices(items: List<WorkspaceNotification>) = JSONArray(items.map {
     JSONObject().put("topic", it.topic).put("kind", it.kind.name).put("title", it.title).put("detail", it.detail)
         .put("unread", it.unread).put("key", it.key).put("sourceId", it.sourceId).put("finishedAt", it.finishedAt)
-        .put("startedAt", it.startedAt).put("runId", it.runId)
+        .put("startedAt", it.startedAt).put("runId", it.runId).put("silent", it.silent)
 })

@@ -32,9 +32,11 @@ class ConversationScrollTest {
     private var loadingOlder by mutableStateOf(false)
     private var olderLoadFailed by mutableStateOf(false)
     private var olderRequests = 0
+    private var onOlderRequested: (() -> Unit)? = null
     private var localSendRevision by mutableLongStateOf(0)
     private var nativeMarkdown = false
     private var targetMessageId by mutableStateOf(0L)
+    private var readingPosition by mutableStateOf<ConversationReadingPosition?>(null)
 
     private fun turn(id: Int, sender: String, lines: Int = 1) = MessageTurn(
         "$id", sender, "Agent", sender != "1", emptyList(), emptyList(), emptyList(),
@@ -44,7 +46,7 @@ class ConversationScrollTest {
     private fun openTimeline(topPadding: Dp = 0.dp, onHeaderOverlap: ((Boolean) -> Unit)? = null) {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         instrumentation.uiAutomation.executeShellCommand(
-            "am start -W -n cc.catsco.android.debug/cc.catsco.android.MessageReviewActivity",
+            "am start -W -n ${instrumentation.targetContext.packageName}/cc.catsco.android.MessageReviewActivity",
         ).use { descriptor -> FileInputStream(descriptor.fileDescriptor).use { it.readBytes() } }
         instrumentation.waitForIdleSync()
         instrumentation.runOnMainSync {
@@ -59,9 +61,11 @@ class ConversationScrollTest {
                                 loading = true
                                 loadingOlder = true
                                 olderLoadFailed = false
+                                onOlderRequested?.invoke()
                             }, Modifier.fillMaxWidth().height(viewport.dp), targetMessageId = targetMessageId,
                                 loadingOlder = loadingOlder, olderLoadFailed = olderLoadFailed, localSendRevision = localSendRevision,
-                                topContentPadding = topPadding, onMessagesBehindHeader = onHeaderOverlap) { entry ->
+                                topContentPadding = topPadding, onMessagesBehindHeader = onHeaderOverlap,
+                                readingPosition = readingPosition) { entry ->
                                 if (nativeMarkdown) {
                                     MessageTurnContent(entry, entry.senderId == "1", "Agent", false, true, {}, {})
                                 } else Column(Modifier.fillMaxWidth().heightIn(min = 90.dp)) {
@@ -113,6 +117,21 @@ class ConversationScrollTest {
         compose.onNodeWithText("消息 25 结束").assertDoesNotExist()
         compose.runOnIdle { targetMessageId = 0 }
         compose.waitForIdle()
+        compose.onNodeWithText("消息 25 结束").assertIsDisplayed()
+    }
+
+    @Test fun restoredReadingPositionSurvivesNewMessagesAndPrependingHistory() {
+        turns = turns.map { it.copy(messageId = it.key.toLong()) }
+        readingPosition = ConversationReadingPosition("one", 10L, 18)
+        openTimeline()
+        val anchor = compose.onNodeWithText("消息 10 结束").assertIsDisplayed()
+        val before = anchor.fetchSemanticsNode().boundsInRoot.top
+        compose.runOnIdle {
+            turns = (-6..0).map { turn(it, "9") } + turns + turn(25, "9")
+        }
+        assertEquals(before, anchor.fetchSemanticsNode().boundsInRoot.top, 1f)
+        compose.onNodeWithText("消息 25 结束").assertDoesNotExist()
+        compose.onNodeWithTag("conversation_latest").performClick()
         compose.onNodeWithText("消息 25 结束").assertIsDisplayed()
     }
 
@@ -181,6 +200,8 @@ class ConversationScrollTest {
         val timeline = compose.onNodeWithTag("conversation_timeline")
         timeline.performTouchInput { swipeDown(durationMillis = 400) }
         timeline.performScrollToIndex(1)
+        compose.runOnIdle { assertEquals(0, olderRequests) }
+        timeline.performTouchInput { swipeDown(durationMillis = 400) }
         compose.onNodeWithText("正在加载更早的消息…").assertIsDisplayed()
         val anchor = compose.onNodeWithText("消息 2 结束")
         val before = anchor.fetchSemanticsNode().boundsInRoot.top
@@ -200,5 +221,38 @@ class ConversationScrollTest {
 
         assertEquals(before, anchor.fetchSemanticsNode().boundsInRoot.top, 1f)
         compose.runOnIdle { assertEquals(2, olderRequests) }
+    }
+
+    @Test fun shortHistoryWaitsForTheManualControlAndDoesNotChainAfterLoading() {
+        turns = listOf(turn(30, "9"))
+        hasMore = true
+        openTimeline()
+        val loadEarlier = compose.onNodeWithText("加载更早消息")
+        loadEarlier.assertIsDisplayed()
+        compose.runOnIdle { assertEquals(0, olderRequests) }
+        loadEarlier.performClick()
+        compose.runOnIdle {
+            assertEquals(1, olderRequests)
+            turns = listOf(turn(29, "1")) + turns
+            loading = false
+            loadingOlder = false
+        }
+        loadEarlier.assertIsDisplayed()
+        compose.runOnIdle { assertEquals(1, olderRequests) }
+    }
+
+    @Test fun oneDragLoadsAtMostOnePageEvenIfTheNextPageArrivesBeforeRelease() {
+        hasMore = true
+        onOlderRequested = {
+            turns = listOf(turn(0, "9")) + turns
+            loading = false
+            loadingOlder = false
+        }
+        openTimeline()
+        val timeline = compose.onNodeWithTag("conversation_timeline")
+        timeline.performTouchInput { swipeDown(durationMillis = 400) }
+        timeline.performScrollToIndex(1)
+        timeline.performTouchInput { swipeDown(durationMillis = 600) }
+        compose.runOnIdle { assertEquals(1, olderRequests) }
     }
 }

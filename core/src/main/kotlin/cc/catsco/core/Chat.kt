@@ -171,6 +171,8 @@ suspend fun loadLatestHistory(
 
 data class MessageQuote(val messageId: Long, val senderName: String, val text: String)
 
+data class LocalAttachmentDraft(val id: String, val name: String, val mime: String)
+
 data class ComposerDraft(
     val text: String = "",
     val attachments: List<Attachment> = emptyList(),
@@ -181,4 +183,5 @@ data class ComposerDraft(
     val taskTitle: String = "",
     val taskCreationId: String = "",
     val followup: Boolean = false,
+    val pendingAttachments: List<LocalAttachmentDraft> = emptyList(),
 )

@@ -1,5 +1,11 @@
 package cc.catsco.android.ui
 
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -19,4 +25,11 @@ internal fun WorkspaceErrorFeedback(error: String?, onConsumed: (String) -> Unit
         }
     }
     SnackbarHost(host)
+}
+
+@Composable
+internal fun ConversationFeedback(text: String, onDismiss: () -> Unit, modifier: Modifier = Modifier) {
+    TextButton(onClick = onDismiss, modifier = modifier.padding(vertical = 2.dp)) {
+        Text(text, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelLarge)
+    }
 }

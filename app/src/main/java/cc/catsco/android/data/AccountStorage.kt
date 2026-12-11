@@ -9,6 +9,7 @@ import cc.catsco.core.*
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.InputStream
 import java.nio.ByteBuffer
 import java.security.KeyStore
 import java.security.MessageDigest
@@ -18,6 +19,7 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
 internal data class VoiceDraftAudio(val pcm: ByteArray, val insertedText: String)
+private val localAttachmentId = Regex("[0-9a-f-]{36}")
 
 private const val HistoryCacheBytes = 4 * 1024 * 1024
 private const val HistoryCacheTopics = 40
@@ -25,6 +27,7 @@ private const val HistoryCacheTopics = 40
 class AccountStorage(context: Context) {
     private val prefs = context.getSharedPreferences("encrypted_workspace", Context.MODE_PRIVATE)
     private val voiceDrafts = File(context.noBackupFilesDir, "voice-drafts")
+    private val attachmentDrafts = File(context.noBackupFilesDir, "attachment-drafts")
     private fun digest(value: String): String = MessageDigest.getInstance("SHA-256")
         .digest(value.toByteArray()).joinToString("") { "%02x".format(it) }
     private fun prefix(session: Session): String = digest("${session.server.value}\n${session.userId}") + ":"
@@ -96,14 +99,61 @@ class AccountStorage(context: Context) {
             MessageQuote(it.optLong("message_id"), it.optString("sender_name"), it.optString("text"))
         }
         return ComposerDraft(value.optString("text"), value.objects("files").map(::attachment), value.optString("client_id"), value.optString("fingerprint"), value.optString("pending_agent"), quote,
-            taskTitle = value.optString("task_title"), taskCreationId = value.optString("task_creation_id"), followup = value.optBoolean("task_followup"))
+            taskTitle = value.optString("task_title"), taskCreationId = value.optString("task_creation_id"), followup = value.optBoolean("task_followup"),
+            pendingAttachments = value.objects("pending_attachments").mapNotNull {
+                val id = it.optString("id")
+                if (localAttachmentId.matches(id)) LocalAttachmentDraft(id, it.optString("name"), it.optString("mime")) else null
+            })
     }
 
-    fun saveDraft(session: Session, topic: String, draft: ComposerDraft) = write(session, "draft:$topic", JSONObject()
+    fun saveDraft(session: Session, topic: String, draft: ComposerDraft) = saveDrafts(session, mapOf(topic to draft))
+
+    internal fun saveDrafts(session: Session, drafts: Map<String, ComposerDraft>) {
+        val editor = prefs.edit()
+        val prefix = prefix(session)
+        drafts.forEach { (topic, draft) -> editor.putString("${prefix}draft:$topic", encrypt(encodeDraft(draft))) }
+        check(editor.commit()) { "无法保存本机草稿。" }
+    }
+
+    private fun encodeDraft(draft: ComposerDraft) = JSONObject()
         .put("text", draft.text).put("files", JSONArray(draft.attachments.map { JSONObject(it.raw) }))
         .put("client_id", draft.clientId).put("fingerprint", draft.fingerprint).put("pending_agent", draft.pendingTaskAgent)
         .put("task_title", draft.taskTitle).put("task_creation_id", draft.taskCreationId).put("task_followup", draft.followup)
-        .put("quote", draft.quote?.let { JSONObject().put("message_id", it.messageId).put("sender_name", it.senderName).put("text", it.text) }).toString())
+        .put("quote", draft.quote?.let { JSONObject().put("message_id", it.messageId).put("sender_name", it.senderName).put("text", it.text) })
+        .put("pending_attachments", JSONArray(draft.pendingAttachments.map {
+            JSONObject().put("id", it.id).put("name", it.name).put("mime", it.mime)
+        })).toString()
+
+    private fun attachmentDraftDir(session: Session) = File(attachmentDrafts, prefix(session).removeSuffix(":"))
+
+    internal fun attachmentDraftFile(session: Session, draft: LocalAttachmentDraft): File {
+        require(localAttachmentId.matches(draft.id))
+        return File(attachmentDraftDir(session), draft.id)
+    }
+
+    internal fun stageAttachmentDraft(session: Session, draft: LocalAttachmentDraft, input: InputStream, limit: Long, checkActive: () -> Unit) {
+        val file = AtomicFile(attachmentDraftFile(session, draft))
+        val output = file.startWrite()
+        try {
+            val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+            var total = 0L
+            while (true) {
+                checkActive()
+                val count = input.read(buffer)
+                if (count < 0) break
+                total += count
+                require(total <= limit) { "文件超过 ${limit / (1024 * 1024)} MB。" }
+                output.write(buffer, 0, count)
+            }
+            file.finishWrite(output)
+        } catch (failure: Exception) {
+            file.failWrite(output)
+            throw failure
+        }
+    }
+
+    internal fun removeAttachmentDraft(session: Session, draft: LocalAttachmentDraft) =
+        AtomicFile(attachmentDraftFile(session, draft)).delete()
 
     private fun voiceDraftDir(session: Session) = File(voiceDrafts, prefix(session).removeSuffix(":"))
     private fun voiceDraftFile(session: Session, topic: String) = AtomicFile(File(voiceDraftDir(session), digest(topic)))
@@ -189,6 +239,7 @@ class AccountStorage(context: Context) {
         prefs.all.keys.filter { it.startsWith(prefix) }.forEach(editor::remove)
         check(editor.commit()) { "无法清除本机资料。" }
         clearVoiceDrafts(session)
+        clearAttachmentDrafts(session)
     }
 
     internal fun clearOfflineData(session: Session, includeDrafts: Boolean) {
@@ -203,11 +254,20 @@ class AccountStorage(context: Context) {
             }
         }
         check(editor.commit()) { "无法清除本机缓存。" }
-        if (includeDrafts) clearVoiceDrafts(session)
+        if (includeDrafts) {
+            clearVoiceDrafts(session)
+            clearAttachmentDrafts(session)
+        }
     }
 
     private fun clearVoiceDrafts(session: Session) {
         voiceDraftDir(session).listFiles()?.forEach { check(it.delete() || !it.exists()) { "无法移除本机录音。" } }
+    }
+
+    private fun clearAttachmentDrafts(session: Session) {
+        attachmentDraftDir(session).listFiles()?.forEach {
+            check(it.delete() || !it.exists()) { "无法移除本机附件。" }
+        }
     }
 
     internal fun removeHistory(session: Session, topic: String) {
@@ -229,7 +289,7 @@ fun chatMessage(raw: JSONObject): ChatMessage {
     val transportKind = raw.first("type", "msg_type")
     val streamEvent = metadata.optString("stream_event")
     val streamId = metadata.first("stream_id").ifBlank { raw.optString("_stream_id") }.trim()
-    val runId = metadata.first("run_id", "runId")
+    val runId = raw.first("run_id", "runId").ifBlank { metadata.first("run_id", "runId") }
     val turnId = metadata.first("turn_id", "turnId", "response_id", "responseId").ifBlank { runId }
     if (transportKind == "stream_delta" || streamEvent == "delta") {
         val fragment = when (content) {
@@ -294,5 +354,6 @@ fun chatMessage(raw: JSONObject): ChatMessage {
         revision = maxOf(decoded?.optLong("revision") ?: 0, planPayload?.optLong("revision") ?: 0),
         blocks = blocks.map(JSONObject::toString),
         afterSequence = raw.optLong("_after_sequence"),
+        runId = runId,
     )
 }

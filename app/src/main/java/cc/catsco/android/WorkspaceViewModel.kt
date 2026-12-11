@@ -34,6 +34,9 @@ data class ResourceState(
     val moreError: String? = null,
 )
 data class OpenLocalFile(val uri: Uri, val mime: String, val name: String = "附件")
+data class ConversationReadingPosition(val topic: String, val messageId: Long = 0, val offset: Int = 0)
+data class ConversationNotice(val text: String, val messageId: Long)
+internal const val ComposerPhotoLimit = 9
 data class AgentSettingsState(val agentId: String, val loading: Boolean = true, val quota: JSONObject? = null, val error: String? = null)
 
 internal fun taskOutputTopic(page: String): String? =
@@ -70,6 +73,7 @@ data class WorkspaceState(
     val busy: Boolean = false,
     val error: String? = null,
     val notice: String? = null,
+    val conversationNotice: ConversationNotice? = null,
     val preview: Boolean = false,
     val employeeId: String = "",
     val draft: String = "",
@@ -83,7 +87,9 @@ data class WorkspaceState(
     val beforeId: Long = 0,
     val sending: Boolean = false,
     val pendingSend: PendingSend? = null,
+    val unconfirmedSend: ComposerDraft? = null,
     val uploading: Boolean = false,
+    val pendingAttachments: List<LocalAttachmentDraft> = emptyList(),
     val connection: String = "未连接",
     val resource: ResourceState = ResourceState(),
     val appearance: String = "system",
@@ -100,6 +106,8 @@ data class WorkspaceState(
     val lastSyncedAt: Long = 0,
     val refreshingConversations: Boolean = false,
     val messageTarget: Long = 0,
+    val messageContextLabel: String = "搜索消息上下文",
+    val readingPosition: ConversationReadingPosition? = null,
     val localDataEpoch: Int = 0,
     val skillTargetId: String = "",
     val voiceCapture: VoiceCapture? = null,
@@ -121,7 +129,9 @@ data class WorkspaceState(
     val conversationFollowups: Map<String, ConversationFollowups> = emptyMap(),
     val restoringSession: Boolean = false,
     val savedAccounts: List<SavedAccount> = emptyList(),
-)
+) {
+    val failedAttachmentCount: Int get() = pendingAttachments.size
+}
 
 data class ConversationFollowups(
     val pendingClientIds: Set<String> = emptySet(),
@@ -137,7 +147,8 @@ internal val WorkspaceState.conversationRunning: Boolean
 
 internal val WorkspaceState.canSendVoice: Boolean
     get() = draft.isBlank() && attachments.isEmpty() && !sending && !uploading && !busy &&
-        !conversationRunning && !taskCreationUncertain && (page != "home" || employeeId.isNotBlank())
+        pendingAttachments.isEmpty() && unconfirmedSend == null && !conversationRunning && !taskCreationUncertain &&
+        (page != "home" || employeeId.isNotBlank())
 
 internal val WorkspaceState.canChangeAccount: Boolean
     get() = session != null && !preview && !busy && !sending && !uploading &&
@@ -195,6 +206,9 @@ class WorkspaceViewModel internal constructor(application: Application, private 
     private var agentSettingsJob: Job? = null
     private var draftSaveJob: Job? = null
     private var pollingJob: Job? = null
+    private var liveResyncJob: Job? = null
+    private var notificationNavigationJob: Job? = null
+    private var lastReadingPosition: ConversationReadingPosition? = null
     private var realtimeFallback = false
     private val actions = mutableSetOf<Job>()
     private val composerDrafts = mutableMapOf<String, ComposerDraft>()
@@ -295,8 +309,13 @@ class WorkspaceViewModel internal constructor(application: Application, private 
     }
 
     private suspend fun readCachedAccount(session: Session) = withContext(Dispatchers.IO) {
+        val position = storage.read(session, "last-conversation")?.let { raw ->
+            runCatching { JSONObject(raw) }.getOrNull()?.let {
+                ConversationReadingPosition(it.optString("topic"), it.optLong("message"), it.optInt("offset").coerceAtLeast(0))
+            }
+        }?.takeIf { it.topic.isNotBlank() }
         CachedAccount(storage.cachedWorkspace(session), storage.lastTaskEmployeeId(session),
-            storage.loadNotificationInbox(session, System.currentTimeMillis()), storage.draft(session, "new-task"))
+            storage.loadNotificationInbox(session, System.currentTimeMillis()), storage.draft(session, "new-task"), position)
     }
 
     private fun activateCachedAccount(session: Session, accounts: List<Session>, cached: CachedAccount, coldStart: Boolean = false) {
@@ -309,10 +328,16 @@ class WorkspaceViewModel internal constructor(application: Application, private 
             employeeId = workspace.employees.defaultTaskEmployeeId(lastTaskEmployeeId),
             busy = coldStart && cached.workspace == null, restoringSession = coldStart && cached.workspace == null)
         restoreComposer("new-task")
+        lastReadingPosition = cached.position
+        if (coldStart) cached.position?.takeIf { position ->
+            workspace.conversations.any { it.id == position.topic }
+        }?.let { position ->
+            openPage("chat/${position.topic}", readingPosition = position)
+        }
     }
 
     private data class CachedAccount(val workspace: Workspace?, val employeeId: String,
-        val inbox: WorkspaceNotificationInbox, val draft: ComposerDraft)
+        val inbox: WorkspaceNotificationInbox, val draft: ComposerDraft, val position: ConversationReadingPosition?)
 
     private suspend fun establish(candidate: Session, resuming: Boolean = false) {
         val session = live.restore(candidate)
@@ -453,7 +478,9 @@ class WorkspaceViewModel internal constructor(application: Application, private 
         employeeSelectionExplicit = false
         restoreTaskEmployeeAfterConversation = false
         lastTaskEmployeeId = ""
-        listOf(screenJob, historyJob, olderHistoryJob, refreshJob, projectsJob, sendJob, uploadJob, metadataJob, agentSettingsJob, draftSaveJob, pollingJob).forEach { it?.cancel() }
+        listOf(screenJob, historyJob, olderHistoryJob, refreshJob, projectsJob, sendJob, uploadJob, metadataJob,
+            agentSettingsJob, draftSaveJob, pollingJob, liveResyncJob, notificationNavigationJob).forEach { it?.cancel() }
+        lastReadingPosition = null
         if (!keepAuthentication) {
             val previous = authJob
             authJob = null
@@ -489,18 +516,18 @@ class WorkspaceViewModel internal constructor(application: Application, private 
                 }
             }
             mutable.value.session?.takeUnless { mutable.value.preview }?.let(channel::connect)
+            synchronizeLiveWorkspace()
             startPolling()
-            if (mutable.value.page.startsWith("chat/")) loadMessages()
-            else if (mutable.value.page !in setOf("home", "settings") && mutable.value.page !in localAccountPages) loadResource()
+            if (!mutable.value.page.startsWith("chat/") && mutable.value.page !in setOf("home", "settings") &&
+                mutable.value.page !in localAccountPages) loadResource()
         } else {
             mutable.value.session?.takeUnless { mutable.value.preview }?.let { session ->
                 val inbox = notificationInbox.value
                 if (inbox.since > 0) TaskOutcomeReminders.schedule(getApplication(), session, inbox.cursor.micros)
             }
-            if (mutable.value.voiceCapture != null) {
-                completeVoiceInput(VoiceDestination.Edit)
-            }
+            preserveVoiceInput()
             pollingJob?.cancel()
+            liveResyncJob?.cancel()
             persistComposer(); channel.disconnect()
         }
     }
@@ -509,14 +536,38 @@ class WorkspaceViewModel internal constructor(application: Application, private 
         composerDrafts.getOrPut(moduleDraftKey(session, "composer:$topic")) { storage.draft(session, topic) }
 
     private fun saveComposerDraft(session: Session, topic: String, draft: ComposerDraft, completion: CompletableDeferred<Unit>? = null) {
-        composerDrafts[moduleDraftKey(session, "composer:$topic")] = draft
-        accountCacheWrites.trySend(AccountCacheWrite(session, { saveDraft(session, topic, draft) }, completion)).getOrThrow()
+        saveComposerDrafts(session, mapOf(topic to draft), completion)
+    }
+
+    private fun saveComposerDrafts(session: Session, drafts: Map<String, ComposerDraft>, completion: CompletableDeferred<Unit>? = null) {
+        drafts.forEach { (topic, draft) -> composerDrafts[moduleDraftKey(session, "composer:$topic")] = draft }
+        accountCacheWrites.trySend(AccountCacheWrite(session, { saveDrafts(session, drafts) }, completion)).getOrThrow()
     }
 
     private suspend fun persistDeliveryDraft(session: Session, topic: String, draft: ComposerDraft) {
         val saved = CompletableDeferred<Unit>()
         saveComposerDraft(session, topic, draft, saved)
         saved.await()
+    }
+
+    private fun sendAttemptTopic(topic: String) = "send-attempt:$topic"
+
+    private fun ComposerDraft.deliveryFingerprint() = text + "\n" + attachments.joinToString("\n") { it.raw } +
+        quote?.let { "\nreply:${it.messageId}" }.orEmpty()
+
+    private fun reconcileConfirmedDelivery(topic: String, messages: List<ChatMessage>) {
+        val state = mutable.value
+        val session = state.session ?: return
+        val attempt = state.unconfirmedSend ?: return
+        if (state.sending || state.page != "chat/$topic" ||
+            messages.none { it.senderId == session.userId && it.clientId == attempt.clientId && it.sequence > 0 }) return
+        persistComposer()
+        val current = composerDraft(session, topic)
+        val sameDraft = current.deliveryFingerprint() == attempt.fingerprint
+        val updated = if (sameDraft) ComposerDraft(pendingAttachments = current.pendingAttachments)
+            else current.copy(clientId = "", fingerprint = "", followup = false)
+        saveComposerDrafts(session, mapOf(topic to updated, sendAttemptTopic(topic) to ComposerDraft()))
+        mutable.update { it.copy(unconfirmedSend = null, draft = updated.text, attachments = updated.attachments, quote = updated.quote) }
     }
 
     private fun currentDraftTopic(): String {
@@ -531,15 +582,18 @@ class WorkspaceViewModel internal constructor(application: Application, private 
         val session = state.session ?: return
         val topic = currentDraftTopic()
         val prior = composerDraft(session, topic)
-        saveComposerDraft(session, topic, prior.copy(
+        val updated = prior.copy(
             text = state.draft, attachments = state.attachments, quote = state.quote,
             taskTitle = if (state.page == "home") state.newTaskTitle else "",
-        ))
+        )
+        if (updated != prior) saveComposerDraft(session, topic, updated)
     }
     private fun restoreComposer(topic: String) {
         val session = mutable.value.session ?: return
         val saved = composerDraft(session, topic)
         mutable.update { it.copy(draft = saved.text, attachments = saved.attachments, quote = saved.quote,
+            pendingAttachments = saved.pendingAttachments,
+            unconfirmedSend = composerDraft(session, sendAttemptTopic(topic)).takeIf { it.clientId.isNotBlank() },
             newTaskTitle = if (it.page == "home") saved.taskTitle else "",
             taskCreationUncertain = it.page == "home" && saved.pendingTaskAgent.isNotEmpty(),
             voiceDraftAvailable = false, voiceDraftProcessing = voiceDraftWorkTopic == topic) }
@@ -558,6 +612,7 @@ class WorkspaceViewModel internal constructor(application: Application, private 
     }
 
     fun navigate(page: String) {
+        notificationNavigationJob?.cancel()
         dismissAgentSettings()
         val current = mutable.value
         val conversationPage = current.page.takeIf { it.startsWith("chat/") }
@@ -713,7 +768,9 @@ class WorkspaceViewModel internal constructor(application: Application, private 
     fun consumeModelPickerRequest() = mutable.update { it.copy(modelPickerRequested = false) }
 
     private fun openPage(page: String, modelPickerRequested: Boolean = false, reuseLibraryResource: Boolean = false,
-        confirmedMessage: ChatMessage? = null, restoredResource: ResourceState? = null) {
+        confirmedMessage: ChatMessage? = null, restoredResource: ResourceState? = null,
+        readingPosition: ConversationReadingPosition? = null) {
+        notificationNavigationJob?.cancel()
         screenJob?.cancel(); historyJob?.cancel(); olderHistoryJob?.cancel()
         if (mutable.value.page != page) discardVoiceInput()
         if (page.startsWith("chat/")) restoreTaskEmployeeAfterConversation = true
@@ -743,6 +800,7 @@ class WorkspaceViewModel internal constructor(application: Application, private 
                 employeeId = if (restoreTaskEmployee) it.workspace.employees.defaultTaskEmployeeId(lastTaskEmployeeId) else it.employeeId,
                 modelPickerRequested = modelPickerRequested,
                 resource = cachedResource ?: ResourceState(loading = libraryPage, query = query), error = null, notice = null,
+                conversationNotice = null, readingPosition = readingPosition?.takeIf { it.messageId > 0 },
                 openUrl = null, messageTarget = 0, loadingMessages = false, loadingOlderMessages = false,
                 olderMessagesFailed = false, replyArrival = null)
             if (confirmedMessage == null) destination else destination.withTimeline(
@@ -753,6 +811,7 @@ class WorkspaceViewModel internal constructor(application: Application, private 
         if (page == "home" || page.startsWith("chat/")) restoreComposer(currentDraftTopic())
         if (page.startsWith("chat/")) {
             val topic = page.removePrefix("chat/")
+            if (lastReadingPosition?.topic != topic) saveReadingPosition(ConversationReadingPosition(topic))
             if (timelineTopic != topic) {
                 timeline = stagedTask?.takeIf { it.first == topic }?.second ?: MessageTimeline()
                 timelineTopic = topic
@@ -761,6 +820,7 @@ class WorkspaceViewModel internal constructor(application: Application, private 
             channel.attention(topic)
             if (confirmedMessage == null) loadMessages(restoreCache = timeline.messages.isEmpty())
         } else {
+            if (page == "home") saveReadingPosition(null)
             channel.attention("")
             if ((cachedResource == null || cachedAccountPage != null && restoredResource == null) &&
                 page !in setOf("home", "settings", "files", "appearance", "wallpaper", "offline", "notifications", "surfaces", "feedback", "server", "redeem") &&
@@ -768,6 +828,22 @@ class WorkspaceViewModel internal constructor(application: Application, private 
                 loadResource()
             }
         }
+    }
+
+    internal fun rememberReadingPosition(topic: String, messageId: Long, offset: Int) {
+        if (mutable.value.page != "chat/$topic" || mutable.value.messageTarget > 0) return
+        saveReadingPosition(ConversationReadingPosition(topic, messageId, offset))
+        if (mutable.value.readingPosition != null) mutable.update { it.copy(readingPosition = null) }
+    }
+
+    private fun saveReadingPosition(position: ConversationReadingPosition?) {
+        val state = mutable.value
+        val session = state.session?.takeUnless { state.preview } ?: return
+        if (lastReadingPosition == position) return
+        lastReadingPosition = position
+        val raw = JSONObject().put("topic", position?.topic.orEmpty()).put("message", position?.messageId ?: 0)
+            .put("offset", position?.offset ?: 0).toString()
+        accountCacheWrites.trySend(AccountCacheWrite(session, { write(session, "last-conversation", raw) }))
     }
 
     fun refresh() = refreshWorkspace(conversationsOnly = false)
@@ -867,10 +943,23 @@ class WorkspaceViewModel internal constructor(application: Application, private 
         val target = result.optLong("message_id")
         openConversation(topic, result.first("topic_name").ifBlank { "对话" })
         if (target <= 0 || mutable.value.page != "chat/$topic") return
+        locateMessage(target, "搜索消息上下文")
+    }
+
+    private fun locateMessage(target: Long, label: String) {
+        val alreadyLoaded = timeline.messages.any { it.sequence == target }
+        mutable.update { it.copy(messageTarget = target, messageContextLabel = label,
+            readingPosition = null, hasMore = false, beforeId = 0, replyArrival = null) }
+        if (alreadyLoaded) {
+            historyJob?.cancel()
+            olderHistoryJob?.cancel()
+            mutable.update { it.copy(loadingMessages = false, loadingOlderMessages = false) }
+            return
+        }
         historyJob?.cancel()
         olderHistoryJob?.cancel()
         timeline = MessageTimeline()
-        mutable.update { it.copy(messageTarget = target, messages = emptyList(), hasMore = false, beforeId = 0, replyArrival = null) }
+        mutable.update { it.copy(messages = emptyList()) }
         loadSearchContext()
     }
 
@@ -903,12 +992,14 @@ class WorkspaceViewModel internal constructor(application: Application, private 
     }
 
     fun showLatestMessages() {
+        notificationNavigationJob?.cancel()
         historyJob?.cancel()
         olderHistoryJob?.cancel()
         timeline = MessageTimeline()
-        mutable.update { it.copy(messageTarget = 0, messages = emptyList(), beforeId = 0, hasMore = false,
+        mutable.update { it.copy(messageTarget = 0, readingPosition = null, messages = emptyList(), beforeId = 0, hasMore = false,
             loadingOlderMessages = false, olderMessagesFailed = false, error = null, replyArrival = null) }
-        loadMessages()
+        rememberReadingPosition(mutable.value.page.removePrefix("chat/"), 0, 0)
+        loadMessages(restoreCache = true)
     }
     fun draft(text: String) {
         mutable.update { it.copy(draft = text) }
@@ -969,6 +1060,7 @@ class WorkspaceViewModel internal constructor(application: Application, private 
                 )
                 if (voiceStop === stop) {
                     voicePendingAudio = result.unsentAudio
+                    if (result.interrupted) voiceDestination = VoiceDestination.Edit
                     finishVoiceInput(result.text, result.warning)
                 }
             } catch (canceled: CancellationException) {
@@ -992,12 +1084,12 @@ class WorkspaceViewModel internal constructor(application: Application, private 
     }
 
     internal fun completeVoiceInput(destination: VoiceDestination) {
+        if (mutable.value.voiceCapture == null || voiceDestination != null) return
         if (destination == VoiceDestination.Cancel) {
             discardVoiceInput()
             return
         }
         val state = mutable.value
-        if (state.voiceCapture == null || voiceDestination != null) return
         voiceDestination = destination
         if (state.voiceCapture == VoiceCapture.Ready) {
             finishVoiceInput(state.voicePreview, state.voiceWarning)
@@ -1008,6 +1100,11 @@ class WorkspaceViewModel internal constructor(application: Application, private 
                     voiceStoppedAt = it.voiceStoppedAt ?: SystemClock.elapsedRealtime())
             }
         }
+    }
+
+    internal fun preserveVoiceInput() {
+        if (voiceDestination == VoiceDestination.Send) voiceDestination = VoiceDestination.Edit
+        else completeVoiceInput(VoiceDestination.Edit)
     }
 
     private fun finishVoiceInput(text: String, warning: String? = null) {
@@ -1160,7 +1257,7 @@ class WorkspaceViewModel internal constructor(application: Application, private 
     fun removeAttachment(index: Int) {
         mutable.update { it.copy(attachments = it.attachments.filterIndexed { i, _ -> i != index }) }; persistComposer()
     }
-    fun dismissError() { mutable.update { it.copy(error = null, notice = null) } }
+    fun dismissError() { mutable.update { it.copy(error = null, notice = null, conversationNotice = null) } }
     fun consumeError(message: String) { mutable.update { if (it.error == message) it.copy(error = null) else it } }
     fun retryCurrent() {
         dismissError()
@@ -1286,6 +1383,24 @@ class WorkspaceViewModel internal constructor(application: Application, private 
                     if (snapshot != recentHistory[topic]) saveRecentHistory(session, topic, snapshot)
                 }
                 if (active && mutable.value.page == "chat/$topic") channel.read(topic, completedThrough)
+                reconcileConfirmedDelivery(topic, merged)
+                val position = mutable.value.readingPosition
+                if (restoreCache && position?.topic == topic && merged.none { it.sequence == position.messageId }) {
+                    val target = position.messageId
+                    // Keep the latest messages visible if the server cannot restore this position.
+                    val result = request(session, "/api/messages", mapOf("topic_id" to topic,
+                        "around_id" to target.toString(), "limit" to "50"))
+                    val context = withContext(Dispatchers.Default) { result.objects("messages").map(::chatMessage) }
+                    ensureActive()
+                    if (epoch != generation || timeline !== requestedTimeline || mutable.value.readingPosition != position) return@launch
+                    if (context.any { it.sequence == target }) {
+                        timeline = MessageTimeline().apply { merge(context) }
+                        mutable.update { it.copy(messages = timeline.messages, messageTarget = target,
+                            messageContextLabel = "历史阅读位置", hasMore = false) }
+                    } else {
+                        mutable.update { it.copy(readingPosition = null) }
+                    }
+                }
             } catch (error: CancellationException) { throw error }
             catch (error: Exception) {
                 if (epoch == generation && timelineTopic == topic && timeline === requestedTimeline) {
@@ -1299,7 +1414,8 @@ class WorkspaceViewModel internal constructor(application: Application, private 
                     }
                     if (older && (error !is ApiFailure || error.status !in setOf(401, 403))) {
                         mutable.update { it.copy(olderMessagesFailed = true) }
-                    } else if (!quiet || error is ApiFailure) {
+                    } else if ((!quiet || error is ApiFailure) && (!restoreCache || mutable.value.messages.isEmpty() ||
+                            error is ApiFailure && error.status == 401)) {
                         report(error)
                     }
                 }
@@ -1315,12 +1431,30 @@ class WorkspaceViewModel internal constructor(application: Application, private 
         job.start()
     }
 
+    private fun synchronizeLiveWorkspace() {
+        if (!active || mutable.value.session == null || mutable.value.preview) return
+        val epoch = generation
+        val page = mutable.value.page
+        val previousRefresh = refreshJob
+        val previousHistory = historyJob
+        liveResyncJob?.cancel()
+        liveResyncJob = viewModelScope.launch {
+            launch {
+                previousRefresh?.join()
+                if (active && epoch == generation) refreshConversations()
+            }
+            launch {
+                previousHistory?.join()
+                if (active && epoch == generation && mutable.value.page == page) loadMessages(quiet = true)
+            }
+        }
+    }
+
     private fun receive(event: JSONObject) {
         if (mutable.value.session == null || mutable.value.preview) return
         if (event.optString("_type") == "ws_open") {
             realtimeFallback = false
-            loadMessages(quiet = true)
-            refreshConversations()
+            synchronizeLiveWorkspace()
             return
         }
         val aggregateFrame = event.optJSONObject("task_status")
@@ -1352,6 +1486,7 @@ class WorkspaceViewModel internal constructor(application: Application, private 
         }
         if (message != null && showingLive) {
             timeline.receive(message)
+            if (message.clientId.isNotBlank()) reconcileConfirmedDelivery(topic, listOf(message))
             val publishedStream = if (message.kind == "stream_delta" || message.streamEvent == "delta") {
                 state.messages.lastOrNull {
                     it.streaming && it.senderId == message.senderId && it.streamId == message.streamId && it.text.isNotBlank()
@@ -1412,7 +1547,12 @@ class WorkspaceViewModel internal constructor(application: Application, private 
                     "failed" -> "该轮任务已失败。"
                     else -> "任务状态已失效，尚未确认停止。"
                 }
-                notice(feedback)
+                val message = timeline.messages.lastOrNull {
+                    it.senderId == status.sourceId && it.runId == status.runId && it.sequence > 0 &&
+                        it.kind == "text" && (it.text.isNotBlank() || it.blocks.isNotEmpty() || it.attachments.isNotEmpty())
+                }
+                mutable.update { it.copy(notice = feedback,
+                    conversationNotice = message?.let { ConversationNotice(feedback, it.sequence) }) }
             }
         }
         if (status.state in setOf("completed", "cancelled", "failed", "stale")) {
@@ -1479,16 +1619,20 @@ class WorkspaceViewModel internal constructor(application: Application, private 
 
     private fun mergeNotifications(newItems: List<WorkspaceNotification>, cursor: OutcomeCursor? = null, quotaPage: String? = null, announce: Boolean = true) {
         val inbox = notificationInbox.value
+        val visiblePage = mutable.value.page.takeIf { active }
         val keys = inbox.items.mapTo(mutableSetOf()) { it.key }
-        val arrivals = newItems.filter { keys.add(it.key) }
+        val arrivals = newItems.filter { keys.add(it.key) }.map { item ->
+            if (!item.silent && visiblePage == "chat/${item.topic}") item.copy(unread = false) else item
+        }
         val items = if (arrivals.isEmpty()) inbox.items else recentNotices(inbox.items + arrivals)
         val latest = if (announce && arrivals.isNotEmpty()) {
-            val newKeys = arrivals.mapTo(mutableSetOf()) { it.key }
+            val newKeys = arrivals.filter { it.canAnnounce(visiblePage) }.mapTo(mutableSetOf()) { it.key }
             items.firstOrNull { it.key in newKeys }
         } else null
+        val inlineQuotaPage = quotaPage?.takeIf { arrivals.any { !it.silent && it.kind == WorkspaceNotificationKind.Quota } }
         val next = inbox.copy(items = items, cursor = maxOf(cursor ?: inbox.cursor, inbox.cursor),
             latestKey = latest?.key ?: inbox.latestKey, arrivalElapsed = if (latest != null) SystemClock.elapsedRealtime() else inbox.arrivalElapsed,
-            quotaPage = if (latest != null) quotaPage ?: inbox.quotaPage else inbox.quotaPage)
+            quotaPage = inlineQuotaPage ?: inbox.quotaPage)
         if (next != inbox) {
             notificationInbox.value = next
             persistNotifications()
@@ -1514,10 +1658,63 @@ class WorkspaceViewModel internal constructor(application: Application, private 
         persistNotifications()
     }
 
+    internal suspend fun openSystemTaskNotice(key: String): Boolean {
+        val session = mutable.value.session ?: return false
+        val epoch = generation
+        val item = notificationInbox.value.items.firstOrNull { it.key == key }
+            ?: withContext(Dispatchers.IO) { storage.backgroundNotices(session).firstOrNull { it.key == key } }
+        if (epoch != generation || item == null || item.silent) return false
+        if (notificationInbox.value.items.none { it.key == key }) mergeNotifications(listOf(item), announce = false)
+        openNotification(item)
+        return true
+    }
+
     internal fun openNotification(item: WorkspaceNotification) {
         readNotification(item)
         if (item.kind == WorkspaceNotificationKind.Quota) navigate("commercial")
-        else openConversation(item.topic, item.title)
+        else {
+            openConversation(item.topic, item.title)
+            val session = mutable.value.session ?: return
+            val page = "chat/${item.topic}"
+            if (mutable.value.page != page || mutable.value.preview || item.sourceId.isBlank()) return
+            val epoch = generation
+            val localSend = mutable.value.localSendRevision
+            notificationNavigationJob?.cancel()
+            notificationNavigationJob = viewModelScope.launch {
+                try {
+                    historyJob?.join()
+                    if (epoch != generation || mutable.value.page != page || mutable.value.localSendRevision != localSend) return@launch
+                    val cached = timeline.messages.lastOrNull {
+                        item.runId.isNotBlank() && it.runId == item.runId && it.senderId == item.sourceId &&
+                            it.kind == "text" && it.sequence > 0 && it.streamEvent !in setOf("delta", "cancel")
+                    }
+                    if (cached != null) {
+                        locateMessage(cached.sequence, "任务结果")
+                        return@launch
+                    }
+                    var before = 0L
+                    repeat(5) {
+                        if (epoch != generation || mutable.value.page != page || mutable.value.localSendRevision != localSend) return@launch
+                        val result = request(session, "/api/messages", mapOf("topic_id" to item.topic, "latest" to "1",
+                            "limit" to "50", "before_id" to before.toString()))
+                        val (target, next, hasMore) = withContext(Dispatchers.Default) {
+                            val ids = notificationReplyMessages(item, result)
+                            val raw = result.objects("messages")
+                            Triple(ids.lastOrNull()?.sequence, result.optLong("next_before_id", raw.minOfOrNull { chatMessage(it).sequence } ?: 0L),
+                                result.optBoolean("has_more", raw.size == 50))
+                        }
+                        ensureActive()
+                        if (mutable.value.localSendRevision != localSend) return@launch
+                        if (target != null || !hasMore || next <= 0 || (before > 0 && next >= before)) {
+                            target?.let { locateMessage(it, "任务结果") }
+                            return@launch
+                        }
+                        before = next
+                    }
+                } catch (canceled: CancellationException) { throw canceled }
+                catch (_: Exception) { /* The destination conversation remains available. */ }
+            }
+        }
     }
 
     internal suspend fun resolveNotificationReply(item: WorkspaceNotification): String? {
@@ -1645,7 +1842,28 @@ class WorkspaceViewModel internal constructor(application: Application, private 
         sendDraft(regeneration = draft)
     }
 
-    fun send(taskTitle: String = "") = sendDraft(taskTitle)
+    fun send(taskTitle: String = "") {
+        val state = mutable.value
+        val attempt = state.unconfirmedSend
+        if (attempt == null) sendDraft(taskTitle)
+        else if (ComposerDraft(state.draft, state.attachments, quote = state.quote).deliveryFingerprint() == attempt.fingerprint) {
+            retryFailedSend()
+        }
+    }
+
+    fun retryFailedSend() {
+        val attempt = mutable.value.unconfirmedSend ?: return
+        sendDraft(retry = attempt)
+    }
+
+    fun continueEditingAfterSend() {
+        val state = mutable.value
+        val session = state.session ?: return
+        if (state.unconfirmedSend == null || state.sending) return
+        persistComposer()
+        saveComposerDraft(session, sendAttemptTopic(currentDraftTopic()), ComposerDraft())
+        mutable.update { it.copy(unconfirmedSend = null) }
+    }
 
     fun loadProjects() {
         val state = mutable.value
@@ -1749,12 +1967,12 @@ class WorkspaceViewModel internal constructor(application: Application, private 
         persistComposer()
     }
 
-    private fun sendDraft(taskTitle: String = "", regeneration: ComposerDraft? = null) {
+    private fun sendDraft(taskTitle: String = "", regeneration: ComposerDraft? = null, retry: ComposerDraft? = null) {
         val state = mutable.value
         val session = state.session ?: return
-        if (sendJob?.isActive == true || state.uploading) return
+        if (sendJob?.isActive == true || state.uploading || (regeneration == null && state.failedAttachmentCount > 0)) return
         if (state.preview) { report(IllegalStateException("调试预览不发送任务，请使用真实账号登录。")); return }
-        if (regeneration == null && state.draft.isBlank() && state.attachments.isEmpty()) return
+        if (regeneration == null && retry == null && state.draft.isBlank() && state.attachments.isEmpty()) return
         if (state.taskCreationUncertain && state.page == "home") { report(IllegalStateException("上次创建结果未确认，请先刷新并检查历史任务。")); return }
         val originalTopic = currentDraftTopic()
         val newTask = state.page == "home"
@@ -1764,12 +1982,12 @@ class WorkspaceViewModel internal constructor(application: Application, private 
         draftSaveJob?.cancel()
         persistComposer()
         val epoch = generation
-        val original = regeneration ?: composerDraft(session, originalTopic)
+        val original = regeneration ?: retry ?: composerDraft(session, originalTopic)
         val snapshot = if (newTask && original.taskCreationId.isBlank()) {
             original.copy(taskCreationId = UUID.randomUUID().toString())
         } else original
         mutable.update {
-            it.copy(sending = true, localSendRevision = it.localSendRevision + 1, error = null,
+            it.copy(sending = true, unconfirmedSend = null, localSendRevision = it.localSendRevision + 1, error = null,
                 pendingSend = if (regeneration == null) PendingSend(state.page, snapshot) else null)
         }
         sendJob = viewModelScope.launch {
@@ -1807,19 +2025,30 @@ class WorkspaceViewModel internal constructor(application: Application, private 
                     }
                 }
                 val deliverySlot = if (regeneration != null) "regenerate:$topic" else topic
-                val fingerprint = snapshot.text + "\n" + snapshot.attachments.joinToString("\n") { it.raw } +
-                    snapshot.quote?.let { "\nreply:${it.messageId}" }.orEmpty()
+                val fingerprint = snapshot.deliveryFingerprint()
                 val saved = if (regeneration != null) withContext(Dispatchers.IO) { storage.draft(session, deliverySlot) }
                     else composerDraft(session, deliverySlot)
                 val clientId = when {
+                    retry != null -> retry.clientId
                     saved.fingerprint == fingerprint && saved.clientId.isNotBlank() -> saved.clientId
                     newTask -> snapshot.taskCreationId
                     else -> UUID.randomUUID().toString()
                 }
-                val sendingFollowup = followup || (saved.clientId == clientId && saved.followup) ||
-                    clientId in mutable.value.conversationFollowups[topic]?.pendingClientIds.orEmpty()
-                persistDeliveryDraft(session, deliverySlot, snapshot.copy(clientId = clientId, fingerprint = fingerprint,
-                    taskTitle = "", taskCreationId = "", followup = sendingFollowup))
+                val sendingFollowup = retry?.followup ?: (followup || (saved.clientId == clientId && saved.followup) ||
+                    clientId in mutable.value.conversationFollowups[topic]?.pendingClientIds.orEmpty())
+                val delivery = snapshot.copy(clientId = clientId, fingerprint = fingerprint,
+                    taskTitle = "", taskCreationId = "", followup = sendingFollowup)
+                if (regeneration != null) persistDeliveryDraft(session, deliverySlot, delivery)
+                else {
+                    if (currentDraftTopic() == topic) persistComposer()
+                    val current = composerDraft(session, topic)
+                    val completion = CompletableDeferred<Unit>()
+                    saveComposerDrafts(session, mapOf(
+                        topic to current.copy(clientId = clientId, fingerprint = fingerprint, followup = sendingFollowup),
+                        sendAttemptTopic(topic) to delivery,
+                    ), completion)
+                    completion.await()
+                }
                 if (sendingFollowup) {
                     mutable.update {
                         val batch = it.conversationFollowups[topic] ?: ConversationFollowups()
@@ -1858,10 +2087,10 @@ class WorkspaceViewModel internal constructor(application: Application, private 
                 val clearComposer = regeneration == null && latest.text == snapshot.text &&
                     latest.attachments == snapshot.attachments && latest.quote == snapshot.quote
                 if (regeneration != null) saveComposerDraft(session, deliverySlot, ComposerDraft())
-                else if (clearComposer) {
-                    saveComposerDraft(session, topic, ComposerDraft())
-                } else {
-                    saveComposerDraft(session, topic, latest.copy(clientId = "", fingerprint = "", followup = false))
+                else {
+                    val nextDraft = if (clearComposer) ComposerDraft()
+                        else latest.copy(clientId = "", fingerprint = "", followup = false)
+                    saveComposerDrafts(session, mapOf(topic to nextDraft, sendAttemptTopic(topic) to ComposerDraft()))
                 }
                 val currentTimeline = timeline.takeIf { timelineTopic == topic }
                 currentTimeline?.receive(deliveredMessage)
@@ -1876,7 +2105,8 @@ class WorkspaceViewModel internal constructor(application: Application, private 
                         )))
                     } else state
                     val received = currentTimeline?.let { withReceipt.withTimeline(topic, it.messages) } ?: withReceipt
-                    val confirmed = received.copy(pendingSend = null)
+                    val confirmed = received.copy(pendingSend = null,
+                        unconfirmedSend = if (received.page == "chat/$topic") null else received.unconfirmedSend)
                     if (clearComposer && confirmed.page == "chat/$topic") confirmed.copy(draft = "", attachments = emptyList(), quote = null)
                     else confirmed
                 }
@@ -1893,9 +2123,14 @@ class WorkspaceViewModel internal constructor(application: Application, private 
                         addNotification(WorkspaceNotification(
                             topic, WorkspaceNotificationKind.Quota, "模型额度不足", "未能发送消息。请查看模型额度和套餐权益。",
                             notificationTime(now), "", key = "quota:${UUID.randomUUID()}", finishedAt = now,
+                            silent = mutable.value.workspace.conversations.any { it.id == topic && it.notificationsMuted },
                         ), destination)
                     }
                     if (newTask && topic != originalTopic) finishCreatedTask(session, originalTopic, topic, snapshot)
+                    if (regeneration == null && mutable.value.page == "chat/$topic") {
+                        val attempt = composerDraft(session, sendAttemptTopic(topic)).takeIf { it.clientId.isNotBlank() }
+                        mutable.update { it.copy(unconfirmedSend = attempt) }
+                    }
                     if (newTask && topic == originalTopic) {
                         val uncertain = error !is ApiFailure || error.status >= 500
                         val latest = composerDraft(session, topic)
@@ -1914,6 +2149,7 @@ class WorkspaceViewModel internal constructor(application: Application, private 
                 if (epoch == generation) {
                     if (newTask) stagedTask = null
                     mutable.update { it.copy(sending = false, pendingSend = null) }
+                    if (timelineTopic == topic) reconcileConfirmedDelivery(topic, timeline.messages)
                 }
             }
         }
@@ -1985,23 +2221,113 @@ class WorkspaceViewModel internal constructor(application: Application, private 
         return uploadUri(session, uri, 8, imagesOnly = true, type = "feedback")
     }
 
-    fun attach(uri: Uri) {
-        val session = mutable.value.session ?: return
-        if (uploadJob?.isActive == true || mutable.value.sending) return
-        persistComposer()
+    fun attach(uri: Uri) = attachMany(listOf(uri))
+
+    fun attachMany(uris: List<Uri>, limit: Int = Int.MAX_VALUE) {
+        val state = mutable.value
+        val session = state.session ?: return
+        if (uris.isEmpty() || state.preview || uploadJob?.isActive == true || state.sending) return
         val topic = currentDraftTopic()
+        val available = (limit - state.attachments.size - state.pendingAttachments.size).coerceAtLeast(0)
+        if (uris.size > available) notice("最多添加 ${ComposerPhotoLimit} 个照片附件。")
+        if (available == 0) return
+        uploadAttachments(session, topic, uris.distinct().take(available), emptyList())
+    }
+
+    fun retryAttachments() {
+        val state = mutable.value
+        val session = state.session ?: return
+        val topic = currentDraftTopic()
+        val pending = state.pendingAttachments
+        if (pending.isEmpty() || state.sending || uploadJob?.isActive == true) return
+        uploadAttachments(session, topic, emptyList(), pending)
+    }
+
+    fun discardFailedAttachments() {
+        val state = mutable.value
+        val session = state.session ?: return
+        if (state.uploading || state.pendingAttachments.isEmpty()) return
+        val topic = currentDraftTopic()
+        val saved = composerDraft(session, topic)
+        val completion = CompletableDeferred<Unit>()
+        saveComposerDraft(session, topic, saved.copy(pendingAttachments = emptyList()), completion)
+        mutable.update { it.copy(pendingAttachments = emptyList()) }
+        viewModelScope.launch {
+            try {
+                completion.await()
+                withContext(Dispatchers.IO) { saved.pendingAttachments.forEach { storage.removeAttachmentDraft(session, it) } }
+            } catch (canceled: CancellationException) { throw canceled }
+            catch (failure: Exception) {
+                if (mutable.value.session == session && currentDraftTopic() == topic) report(failure)
+            }
+        }
+    }
+
+    private suspend fun stageAttachment(session: Session, uri: Uri): LocalAttachmentDraft = withContext(Dispatchers.IO) {
+        val resolver = getApplication<Application>().contentResolver
+        val mime = resolver.getType(uri) ?: "application/octet-stream"
+        val name = resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) cursor.getString(0) else null
+        }.orEmpty().ifBlank { "附件" }.take(255)
+        val draft = LocalAttachmentDraft(UUID.randomUUID().toString(), name, mime)
+        val context = currentCoroutineContext()
+        resolver.openInputStream(uri)?.use {
+            storage.stageAttachmentDraft(session, draft, it, 100L * 1024 * 1024) { context.ensureActive() }
+        } ?: error("无法读取所选文件。")
+        draft
+    }
+
+    private suspend fun saveAttachmentEdit(session: Session, topic: String, draft: ComposerDraft) {
+        val completion = CompletableDeferred<Unit>()
+        saveComposerDraft(session, topic, draft, completion)
+        if (currentDraftTopic() == topic) mutable.update {
+            it.copy(attachments = draft.attachments, pendingAttachments = draft.pendingAttachments)
+        }
+        completion.await()
+    }
+
+    private fun uploadAttachments(session: Session, topic: String, uris: List<Uri>, retry: List<LocalAttachmentDraft>) {
+        persistComposer()
         val epoch = generation
         mutable.update { it.copy(uploading = true, error = null) }
         uploadJob = viewModelScope.launch {
             try {
-                val uploaded = attachment(uploadUri(session, uri, 100))
-                ensureActive()
-                if (epoch != generation) return@launch
-                val saved = composerDraft(session, topic)
-                saveComposerDraft(session, topic, saved.copy(attachments = saved.attachments + uploaded))
-                if (currentDraftTopic() == topic) mutable.update { it.copy(attachments = it.attachments + uploaded) }
-            } catch (error: CancellationException) { throw error }
-            catch (error: Exception) { if (epoch == generation) report(error) }
+                val staged = retry.toMutableList()
+                var stagingFailure: Exception? = null
+                for (uri in uris) {
+                    try {
+                        val file = stageAttachment(session, uri)
+                        val saved = composerDraft(session, topic)
+                        saveAttachmentEdit(session, topic, saved.copy(pendingAttachments = saved.pendingAttachments + file))
+                        staged += file
+                    } catch (canceled: CancellationException) { throw canceled }
+                    catch (failure: Exception) { stagingFailure = failure }
+                }
+                for (file in staged) {
+                    try {
+                        val uploaded = withContext(Dispatchers.IO) {
+                            val local = storage.attachmentDraftFile(session, file)
+                            require(local.isFile) { "本机附件无法读取，请重新选择。" }
+                            attachment(JSONObject(repository.upload(session, local, file.name, file.mime)))
+                        }
+                        val saved = composerDraft(session, topic)
+                        saveAttachmentEdit(session, topic, saved.copy(attachments = saved.attachments + uploaded,
+                            pendingAttachments = saved.pendingAttachments - file))
+                        withContext(Dispatchers.IO) { storage.removeAttachmentDraft(session, file) }
+                    } catch (canceled: CancellationException) { throw canceled }
+                    catch (failure: Exception) {
+                        if ((failure as? ApiFailure)?.status == 401) {
+                            report(failure)
+                            return@launch
+                        }
+                        if (currentDraftTopic() == topic &&
+                            (failure is IllegalArgumentException || (failure as? ApiFailure)?.status in setOf(400, 413, 415))) {
+                            report(failure, "无法上传「${file.name}」。")
+                        }
+                    }
+                }
+                if (epoch == generation && currentDraftTopic() == topic) stagingFailure?.let { report(it, "有附件未能保存到本机。") }
+            }
             finally { if (epoch == generation) mutable.update { it.copy(uploading = false) } }
         }
     }
@@ -2083,7 +2409,12 @@ class WorkspaceViewModel internal constructor(application: Application, private 
 
     suspend fun request(session: Session, path: String, query: Map<String, String> = emptyMap(), method: String = "GET", body: JSONObject? = null): JSONObject {
         val epoch = generation
-        val result = JSONObject(repository.resource(session, path, query, method, body?.toString()))
+        val source = repository
+        val result = if (source is HttpWorkspaceRepository) {
+            source.api(session.server, path, session.token, method, query, body)
+        } else {
+            JSONObject(source.resource(session, path, query, method, body?.toString()))
+        }
         currentCoroutineContext().ensureActive()
         if (epoch != generation) throw CancellationException()
         return result
@@ -2109,7 +2440,7 @@ class WorkspaceViewModel internal constructor(application: Application, private 
         job.invokeOnCompletion { actions.remove(job) }
     }
 
-    fun notice(text: String) { mutable.update { it.copy(notice = text) } }
+    fun notice(text: String) { mutable.update { it.copy(notice = text, conversationNotice = null) } }
 
     internal fun createCommercialPurchase(purchase: CommercialPurchase, onFailure: (String) -> Unit) {
         val current = mutable.value
@@ -2247,6 +2578,7 @@ class WorkspaceViewModel internal constructor(application: Application, private 
         if (includeDrafts) {
             draftSaveJob?.cancel()
             voiceDraftRetry?.cancel()
+            uploadJob?.cancel()
         }
         libraryResources.clear()
         accountPages.clear()
@@ -2267,7 +2599,8 @@ class WorkspaceViewModel internal constructor(application: Application, private 
             moduleDrafts.keys.removeAll { it.startsWith(prefix) }
             moduleQueries.keys.removeAll { it.startsWith(prefix) }
             mutable.update { it.copy(draft = "", attachments = emptyList(), taskCreationUncertain = false,
-                voiceDraftAvailable = false, localDataEpoch = it.localDataEpoch + 1) }
+                voiceDraftAvailable = false, pendingAttachments = emptyList(), unconfirmedSend = null,
+                localDataEpoch = it.localDataEpoch + 1) }
         }
         notice(if (includeDrafts) "离线缓存和本机草稿已清除。" else "本机缓存已清除。")
     }

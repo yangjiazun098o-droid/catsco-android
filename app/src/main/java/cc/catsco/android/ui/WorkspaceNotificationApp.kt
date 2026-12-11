@@ -16,6 +16,7 @@ import androidx.compose.ui.platform.LocalAccessibilityManager
 import androidx.compose.ui.unit.dp
 import cc.catsco.android.WorkspaceState
 import cc.catsco.android.WorkspaceViewModel
+import cc.catsco.android.data.canAnnounce
 import kotlinx.coroutines.delay
 
 private const val bannerTimeoutMillis = 3_000L
@@ -71,12 +72,17 @@ internal fun WorkspaceNotificationApp(
         val latest = notices.firstOrNull { it.key == latestKey } ?: return@LaunchedEffect
         val age = (SystemClock.elapsedRealtime() - arrival).coerceAtLeast(0)
         if (latest.key != lastHandled) {
-            if (!showCenter && !expanded && latest.unread && age < timeout) bannerKey = latest.key
+            if (!showCenter && !expanded && latest.unread && age < timeout && latest.canAnnounce(state.page)) {
+                bannerKey = latest.key
+            }
             lastHandled = latest.key
         }
         showBadge = age < headerBadgeMillis
         delay((headerBadgeMillis - age).coerceAtLeast(0))
         showBadge = false
+    }
+    LaunchedEffect(state.page, banner?.key) {
+        if (banner?.canAnnounce(state.page) == false) dismissBanner()
     }
     LaunchedEffect(banner?.key, expanded, timeout) {
         val showing = banner ?: return@LaunchedEffect
@@ -92,8 +98,8 @@ internal fun WorkspaceNotificationApp(
     Box(Modifier.fillMaxSize()) {
         CatsCoApp(
             state, model,
-            notificationUnreadCount = notices.count { it.unread },
-            showNotificationBadge = showBadge && notices.any { it.unread },
+            notificationUnreadCount = notices.count { it.unread && !it.silent },
+            showNotificationBadge = showBadge && notices.any { it.unread && !it.silent },
             onNotifications = { dismissBanner(); showCenter = true },
             notificationBanner = {
                 WorkspaceNotificationBanner(

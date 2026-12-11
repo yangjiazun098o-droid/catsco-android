@@ -1,15 +1,52 @@
 package cc.catsco.android
 
 import cc.catsco.android.ui.normalizeMessageMarkdown
+import cc.catsco.android.ui.StreamingMarkdownDocument
 import cc.catsco.android.ui.tableColumnWidths
 import cc.catsco.android.ui.readableMessageSpans
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.commonmark.parser.Parser
 import org.commonmark.node.StrongEmphasis
+import org.commonmark.ext.gfm.tables.TablesExtension
+import org.commonmark.renderer.html.HtmlRenderer
 
 class MessageMarkdownTest {
+    @Test fun streamingMarkdownReusesClosedParagraphsAndKeepsComplexMarkdownEquivalent() {
+        val extensions = listOf(TablesExtension.create())
+        val parser = Parser.builder().extensions(extensions).build()
+        val renderer = HtmlRenderer.builder().extensions(extensions).build()
+        lateinit var parsedSource: String
+        fun parse(text: String, previous: StreamingMarkdownDocument? = null) = StreamingMarkdownDocument.parse(
+            text, previous,
+            parseBlocks = { source ->
+                parsedSource = source
+                generateSequence(parser.parse(normalizeMessageMarkdown(source)).firstChild) { it.next }.toList()
+            },
+            reuseBlock = { _, _ -> false },
+        ).also { document ->
+            assertEquals(renderer.render(parser.parse(normalizeMessageMarkdown(text))),
+                document.blocks.joinToString("") { renderer.render(it) })
+        }
+
+        val prefix = "# 摘要\n\n" + (1..40).joinToString("") { "第 $it 段 ** 「重点」。**\n\n" }
+        val first = parse(prefix + "继续")
+        val complex = "继续阅读 [链接][ref]。\n\n| A | B |\n|---|---|\n|甲|乙|\n\n- 清单一\n- 清单二\n\n```text\n** 中文 **\n```"
+        val next = parse(prefix + complex, first)
+        assertEquals(complex, parsedSource)
+        assertSame(first.blocks.first(), next.blocks.first())
+        assertSame(first.blocks[40], next.blocks[40])
+
+        val resolved = complex + "\n\n[ref]: https://example.com"
+        parse(prefix + resolved, next)
+        assertEquals(resolved, parsedSource)
+        val corrected = "# 修正标题\n\n" + resolved
+        parse(corrected, next)
+        assertEquals(corrected, parsedSource)
+    }
+
     @Test fun realMarkwonEmphasisUsesTheSameReadingWeightRule() {
         val context = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.content.Context>()
         val renderer = io.noties.markwon.Markwon.create(context)

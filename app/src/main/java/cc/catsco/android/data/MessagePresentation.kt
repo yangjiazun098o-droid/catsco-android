@@ -50,6 +50,7 @@ data class MessageTurn(
 private val processTypes = setOf("thinking", "reasoning", "assistant_text", "tool_use", "tool_call", "tool_result", "runtime_plan", "process")
 private val mediaTypes = setOf("image", "file", "attachment", "audio", "voice", "video")
 private val assistantRoles = setOf("assistant", "agent")
+private val replyStreamKinds = setOf("stream_delta", "text", "assistant_text")
 
 internal fun decodedJson(value: Any?): Any? = if (value is String) {
     runCatching { JSONObject(value) }.getOrNull() ?: runCatching { JSONArray(value) }.getOrNull() ?: value
@@ -227,9 +228,15 @@ internal fun projectMessages(messages: List<ChatMessage>, currentUser: String, a
     }
     val previousGroups = cache.groups
     val nextGroups = HashMap<String, CachedMessageTurn>(groups.size)
+    val usedStreamKeys = HashSet<String>()
     val turns = groups.map { group ->
         val first = group.first()
         val isAssistant = assistant(first)
+        val streamKey = if (isAssistant && first.kind in replyStreamKinds && first.streamId.isNotBlank()) {
+            "stream:${first.senderId}:${first.streamId}".takeIf(usedStreamKeys::add)
+        } else null
+        // Keep the same timeline item when the persisted reply replaces its partial.
+        val displayKey = streamKey ?: first.key
         val last = group.last()
         val finalMessage = group.lastOrNull { entry ->
             entry.sequence > 0 && blocks[entry.key].orEmpty().any { it.optString("type") == "text" }
@@ -241,7 +248,7 @@ internal fun projectMessages(messages: List<ChatMessage>, currentUser: String, a
         } else null
         val followup = !isAssistant && first.sequence in followupMessageIds
         val cached = previousGroups[first.key]
-        if (cached != null && cached.assistant == isAssistant && cached.quote == quote && cached.followup == followup &&
+        if (cached != null && cached.turn.key == displayKey && cached.assistant == isAssistant && cached.quote == quote && cached.followup == followup &&
             cached.messages.size == group.size && group.indices.all { cached.messages[it] === group[it] }) {
             nextGroups[first.key] = cached
             return@map cached.turn
@@ -269,7 +276,7 @@ internal fun projectMessages(messages: List<ChatMessage>, currentUser: String, a
             fields.getValue(message).executionState.takeIf(String::isNotBlank)
         }.orEmpty()
         MessageTurn(
-            group.first().key, last.senderId, group.lastOrNull { it.senderName.isNotBlank() }?.senderName.orEmpty(), isAssistant,
+            displayKey, last.senderId, group.lastOrNull { it.senderName.isNotBlank() }?.senderName.orEmpty(), isAssistant,
             trace.first, trace.second,
             working.filter { it.optString("type") == "assistant_text" }.map { it.first("text", "content") }.filter(String::isNotBlank),
             output.filter { it.optString("type") == "text" }.map { it.first("text", "content") }.filter(String::isNotBlank),

@@ -56,6 +56,7 @@ internal data class WorkspaceNotification(
     val finishedAt: Long = 0,
     val startedAt: Long = 0,
     val runId: String = "",
+    val silent: Boolean = false,
 )
 
 @OptIn(ExperimentalMaterial3Api::class)

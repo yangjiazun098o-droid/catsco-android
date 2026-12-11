@@ -9,6 +9,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.unit.dp
+import androidx.core.view.allViews
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
 import androidx.test.runner.lifecycle.Stage
@@ -131,7 +132,7 @@ class AgentActivityTest {
         assertEquals(listOf("处理补充内容"), turns[3].text)
     }
 
-    @Test fun aReplyReceivedInFullOpensFromTheWaitingBubble() {
+    @Test fun aReplyReceivedInFullIsDisplayedOnTheFirstFrame() {
         var loading by mutableStateOf(true)
         show {
             CatsCoTheme {
@@ -146,16 +147,33 @@ class AgentActivityTest {
         val initial = compose.onNodeWithTag("agent-loading-bubble").fetchSemanticsNode().boundsInRoot
         compose.mainClock.autoAdvance = false
         compose.runOnIdle { loading = false }
-        compose.mainClock.advanceTimeBy(80)
-        val middle = compose.onNodeWithTag("agent-response-bubble").fetchSemanticsNode().boundsInRoot
-        assertEquals(initial.left, middle.left, 1f)
-        assertEquals(initial.top, middle.top, 1f)
-        assertTrue(middle.width > initial.width)
-        assertTrue(middle.width < with(compose.density) { 340.dp.toPx() })
-        compose.mainClock.advanceTimeBy(240)
-        compose.onNodeWithTag("agent-response-bubble").assertWidthIsEqualTo(340.dp).assertHeightIsEqualTo(100.dp)
+        compose.mainClock.advanceTimeByFrame()
+        val reply = compose.onNodeWithTag("agent-response-bubble")
+        val bounds = reply.fetchSemanticsNode().boundsInRoot
+        assertEquals(initial.left, bounds.left, 1f)
+        assertEquals(initial.top, bounds.top, 1f)
+        reply.assertWidthIsEqualTo(340.dp).assertHeightIsEqualTo(100.dp)
+        compose.onNodeWithText("完整回复").assertIsDisplayed()
+        compose.onNodeWithTag("agent-loading-bubble").assertDoesNotExist()
         compose.onNodeWithTag("agent-stream-indicator").assertDoesNotExist()
         compose.mainClock.autoAdvance = true
+    }
+
+    @Test fun aLongMarkdownUpdateKeepsTheExistingNativeParagraph() {
+        val opening = "已经显示的第一段。"
+        val appended = "稍后追加的长段落。".repeat(160)
+        var source by mutableStateOf(opening)
+        show { CatsCoTheme { MarkdownContent(source) } }
+        fun paragraph(text: String) = host.window.decorView.allViews.filterIsInstance<MessageTextView>()
+            .firstOrNull { it.isShown && it.text.toString() == text }
+        val first = compose.runOnIdle { checkNotNull(paragraph(opening)) }
+        compose.runOnIdle { source += "\n\n$appended" }
+        compose.waitUntil(5_000) {
+            compose.runOnIdle {
+                assertSame(first, paragraph(opening))
+                paragraph(appended) != null
+            }
+        }
     }
 
     @Test fun liveReplyUsesFullWidthImmediatelyAndKeepsItWhenFinalized() {

@@ -2,6 +2,7 @@ package cc.catsco.android
 
 import android.os.Bundle
 import android.content.Intent
+import android.net.Uri
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -9,6 +10,7 @@ import androidx.activity.SystemBarStyle
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.*
+import androidx.core.content.IntentCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import cc.catsco.android.ui.CatsCoApp
@@ -26,7 +28,7 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         inboundHandled = savedInstanceState?.getBoolean("inboundHandled") ?: false
         if (!inboundHandled) inboundIntent = intent?.takeIf {
-            it.action in setOf(Intent.ACTION_VIEW, Intent.ACTION_SEND, openTaskNotices)
+            it.action == Intent.ACTION_VIEW || it.isShare() || it.action == openTaskNotices
         }
         setContent {
             val model: WorkspaceViewModel = viewModel()
@@ -37,6 +39,7 @@ class MainActivity : ComponentActivity() {
                 val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
                     when (event) {
                         androidx.lifecycle.Lifecycle.Event.ON_START -> model.foreground(true)
+                        androidx.lifecycle.Lifecycle.Event.ON_PAUSE -> model.preserveVoiceInput()
                         androidx.lifecycle.Lifecycle.Event.ON_STOP -> model.foreground(false)
                         else -> Unit
                     }
@@ -44,18 +47,26 @@ class MainActivity : ComponentActivity() {
                 owner.lifecycle.addObserver(observer)
                 onDispose { owner.lifecycle.removeObserver(observer) }
             }
-            LaunchedEffect(state.session?.userId, state.busy, inboundIntent) {
+            LaunchedEffect(state.session?.server, state.session?.userId, state.busy, state.sending, state.uploading, inboundIntent) {
                 val incoming = inboundIntent
                 if (state.session != null && !state.busy && incoming != null) {
                     if (incoming.action == openTaskNotices) {
                         if (incoming.getStringExtra("account") == state.session?.userId &&
-                            incoming.getStringExtra("server") == state.session?.server?.value) notificationCenterRequest++
+                            incoming.getStringExtra("server") == state.session?.server?.value) {
+                            val key = incoming.getStringExtra(taskNoticeKeyExtra)
+                            if (key.isNullOrBlank() || !model.openSystemTaskNotice(key)) notificationCenterRequest++
+                        }
                         inboundIntent = null
                         inboundHandled = true
-                    } else if (incoming.action == Intent.ACTION_SEND) {
+                    } else if (incoming.isShare()) {
+                        if (state.sending || state.uploading) return@LaunchedEffect
                         model.navigate("home")
-                        incoming.getStringExtra(Intent.EXTRA_TEXT)?.let { text -> model.draft(listOf(model.state.value.draft, text).filter(String::isNotBlank).joinToString("\n\n")) }
-                        androidx.core.content.IntentCompat.getParcelableExtra(incoming, Intent.EXTRA_STREAM, android.net.Uri::class.java)?.let(model::attach)
+                        incoming.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()?.let { text ->
+                            model.draft(listOf(model.state.value.draft, text).filter(String::isNotBlank).joinToString("\n\n"))
+                        }
+                        val files = sharedAttachmentUris(incoming)
+                        if (incoming.action == Intent.ACTION_SEND_MULTIPLE) model.attachMany(files, ComposerPhotoLimit)
+                        else files.firstOrNull()?.let(model::attach)
                         inboundIntent = null
                         inboundHandled = true
                     } else {
@@ -78,7 +89,7 @@ class MainActivity : ComponentActivity() {
                     CatsCoApp(state, model)
                 } else key(state.session?.server, state.session?.userId, state.localDataEpoch) {
                     val quotaNotice = if (state.page == inbox.quotaPage) inbox.items.firstOrNull {
-                        it.kind == WorkspaceNotificationKind.Quota &&
+                        !it.silent && it.kind == WorkspaceNotificationKind.Quota &&
                             (state.page == "home" || state.page == "chat/${it.topic}")
                     } else null
                     WorkspaceNotificationApp(state, model, inbox.items, inbox.latestKey,
@@ -101,6 +112,18 @@ class MainActivity : ComponentActivity() {
         outState.putBoolean("inboundHandled", inboundHandled)
         super.onSaveInstanceState(outState)
     }
+}
+
+private fun Intent.isShare() = action == Intent.ACTION_SEND || action == Intent.ACTION_SEND_MULTIPLE
+
+internal fun sharedAttachmentUris(intent: Intent): List<Uri> {
+    if (!intent.isShare()) return emptyList()
+    val streams = if (intent.action == Intent.ACTION_SEND_MULTIPLE) {
+        IntentCompat.getParcelableArrayListExtra(intent, Intent.EXTRA_STREAM, Uri::class.java).orEmpty()
+    } else listOfNotNull(IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java))
+    val clip = intent.clipData
+    return (streams.asSequence() + (0 until (clip?.itemCount ?: 0)).asSequence().mapNotNull { clip?.getItemAt(it)?.uri })
+        .filter { it.scheme == "content" }.distinct().toList()
 }
 
 internal fun conversationTopic(uri: android.net.Uri?): String? {

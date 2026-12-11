@@ -44,6 +44,8 @@ import org.commonmark.node.IndentedCodeBlock
 import org.commonmark.node.ThematicBreak
 import org.commonmark.node.BulletList
 import org.commonmark.node.OrderedList
+import org.commonmark.node.ListBlock
+import org.commonmark.node.ListItem
 import org.commonmark.node.Heading
 import org.commonmark.node.Image as MarkdownImage
 import org.commonmark.node.HardLineBreak
@@ -64,15 +66,13 @@ private data class ConversationProjection(val turns: List<MessageTurn>, val mess
 
 // CommonMark nodes contain content only. Keep them within the current conversation.
 private class MarkdownDocuments {
-    private data class StreamingDocument(val text: String, val blocks: List<Node>)
-
     private val parser = org.commonmark.parser.Parser.builder()
         .extensions(listOf(org.commonmark.ext.gfm.tables.TablesExtension.create())).build()
     private val documents = object : android.util.LruCache<String, List<Node>>(192_000) {
         override fun sizeOf(key: String, value: List<Node>) = key.length.coerceAtLeast(1)
     }
     private val streamFrames = android.util.LruCache<String, List<Node>>(12)
-    private var activeReplies = emptyMap<String, List<StreamingDocument>>()
+    private var activeReplies = emptyMap<String, List<StreamingMarkdownDocument>>()
 
     fun cached(text: String): List<Node>? = streamFrames.get(text) ?: documents.get(text)
 
@@ -80,7 +80,7 @@ private class MarkdownDocuments {
         .also { documents.put(text, it) }
 
     fun prepareStreamingReplies(turns: List<MessageTurn>) {
-        val next = mutableMapOf<String, List<StreamingDocument>>()
+        val next = mutableMapOf<String, List<StreamingMarkdownDocument>>()
         for (turn in turns) {
             if (turn.assistant && turn.streaming) {
                 next[turn.key] = prepareReply(turn.text, activeReplies[turn.key].orEmpty())
@@ -94,19 +94,12 @@ private class MarkdownDocuments {
         activeReplies = next
     }
 
-    private fun prepareReply(texts: List<String>, previous: List<StreamingDocument>): List<StreamingDocument> =
+    private fun prepareReply(texts: List<String>, previous: List<StreamingMarkdownDocument>): List<StreamingMarkdownDocument> =
         texts.mapIndexed { index, text ->
-            val prior = previous.getOrNull(index)
-            val document = if (prior?.text == text) prior else {
-                val parsed = parser.parse(normalizeMessageMarkdown(text)).children()
-                val blocks = parsed.mapIndexed { blockIndex, block ->
-                    // Detach top-level blocks so reused nodes retain only their own subtree.
-                    block.unlink()
-                    val old = prior?.blocks?.getOrNull(blockIndex)
-                    if (old != null && sameStreamingBlock(block, old)) old else block
-                }
-                StreamingDocument(text, blocks)
-            }
+            val document = StreamingMarkdownDocument.parse(text, previous.getOrNull(index),
+                parseBlocks = { parser.parse(normalizeMessageMarkdown(it)).children() },
+                reuseBlock = ::sameStreamingBlock,
+            )
             streamFrames.put(text, document.blocks)
             document
         }
@@ -206,7 +199,7 @@ fun ConversationScreen(state: WorkspaceState, model: WorkspaceViewModel, modifie
         Column(modifier.fillMaxSize()) {
             if (hasHeader) Spacer(Modifier.height(topContentPadding))
             if (state.messageTarget > 0) Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text("搜索消息上下文", Modifier.weight(1f), fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(state.messageContextLabel, Modifier.weight(1f), fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 TextButton(onClick = model::showLatestMessages) { Text("回到最新") }
             }
             if (showConnection) {
@@ -223,7 +216,10 @@ fun ConversationScreen(state: WorkspaceState, model: WorkspaceViewModel, modifie
                 loadingOlder = state.loadingOlderMessages,
                 olderLoadFailed = state.olderMessagesFailed,
                 onMessagesBehindHeader = onMessagesBehindHeader,
+                readingPosition = state.readingPosition,
+                onReadingPositionChanged = { messageId, offset -> model.rememberReadingPosition(topic, messageId, offset) },
             ) { turn ->
+                Column {
                     MessageTurnContent(
                         turn = turn,
                         mine = turn.senderId == userId,
@@ -242,6 +238,12 @@ fun ConversationScreen(state: WorkspaceState, model: WorkspaceViewModel, modifie
                         replyArrival = state.replyArrival?.takeIf { it.topic == topic && it.messageId == turn.messageId },
                         onReplyArrivalConsumed = model::consumeReplyArrival,
                     )
+                    val notice = state.conversationNotice
+                    if (notice != null && state.notice == notice.text &&
+                        (notice.messageId == turn.messageId || notice.messageId in turn.sourceMessageIds)) {
+                        ConversationFeedback(notice.text, model::dismissError)
+                    }
+                }
             }
         }
     }
@@ -327,14 +329,15 @@ fun MarkdownContent(text: String, attachedImageUrls: Set<String>? = null, visibl
     }
     val docs = LocalMarkdownDocuments.current ?: remember { MarkdownDocuments() }
     val ready = remember(docs, text) { docs.cached(text) ?: if (text.length < 1200) docs.parse(text) else null }
-    if (ready != null) {
-        MarkdownBlocks(renderer, ready, attachedImageUrls = attachedImageUrls, visibleCharacters = visibleCharacters)
-    } else {
-        val parsed by produceState<List<Node>?>(null, docs, text) {
-            value = withContext(Dispatchers.Default) { docs.parse(text) }
+    key(docs) {
+        var displayed by remember { mutableStateOf(ready) }
+        if (ready != null) SideEffect { displayed = ready }
+        LaunchedEffect(text, ready) {
+            if (ready == null) displayed = withContext(Dispatchers.Default) { docs.parse(text) }
         }
-        parsed?.let { MarkdownBlocks(renderer, it, attachedImageUrls = attachedImageUrls, visibleCharacters = visibleCharacters) }
-            ?: Spacer(Modifier.height(25.dp))
+        (ready ?: displayed)?.let {
+            MarkdownBlocks(renderer, it, attachedImageUrls = attachedImageUrls, visibleCharacters = visibleCharacters)
+        }
     }
 }
 
@@ -522,14 +525,40 @@ private fun Node.children(): List<Node> = buildList {
     }
 }
 
+private class ListParagraphSpans {
+    private var previous: Paragraph? = null
+    private var spans: CharSequence? = null
+
+    fun resolve(node: Paragraph, render: () -> CharSequence): CharSequence {
+        val old = previous
+        previous = node
+        val list = node.parent?.parent as? ListBlock
+        val oldList = old?.parent?.parent as? ListBlock
+        // Parsing the next streaming fragment recreates the list nodes. Reuse
+        // spans for finished paragraphs with the same markup and list style.
+        return spans?.takeIf {
+            old != null && list?.javaClass == oldList?.javaClass && list?.isTight == oldList?.isTight &&
+                sameStreamingBlock(node, old)
+        } ?: render().also { spans = it }
+    }
+}
+
 @Composable
 private fun MarkdownText(renderer: Markwon, node: Node, modifier: Modifier, visibleCharacters: Int = Int.MAX_VALUE) {
     val context = LocalContext.current
+    val listParagraphSpans = if (node is Paragraph && node.parent is ListItem) {
+        remember(renderer, context) { ListParagraphSpans() }
+    } else null
     val styled = remember(renderer, node, context) {
-        val rendered = if (node is TableCell) android.text.SpannableStringBuilder().apply {
-            node.children().forEach { append(renderer.render(it)) }
-        } else renderer.render(node)
-        readableMessageSpans(rendered.trim(), context)
+        fun render(): CharSequence {
+            val rendered = if (node is TableCell) android.text.SpannableStringBuilder().apply {
+                node.children().forEach { append(renderer.render(it)) }
+            } else renderer.render(node)
+            val content = android.text.SpannableStringBuilder(readableMessageSpans(rendered.trim(), context))
+            android.text.util.Linkify.addLinks(content, android.text.util.Linkify.WEB_URLS)
+            return content
+        }
+        if (node is Paragraph && listParagraphSpans != null) listParagraphSpans.resolve(node, ::render) else render()
     }
     val color = markdownForeground().toArgb()
     val revealEnd = if (visibleCharacters >= styled.length) null else {
@@ -561,9 +590,7 @@ private fun MarkdownText(renderer: Markwon, node: Node, modifier: Modifier, visi
             androidx.core.widget.TextViewCompat.setLineHeight(view, lineHeight)
             view.typeface = if (node is TableCell && node.isHeader) CatsCoFonts.bold(view.context) else CatsCoFonts.regular(view.context)
             if (view.tag !== styled) {
-                val content = android.text.SpannableStringBuilder(styled)
-                android.text.util.Linkify.addLinks(content, android.text.util.Linkify.WEB_URLS)
-                view.text = content
+                view.text = styled
                 view.tag = styled
             }
             view.revealPrefix(revealEnd)

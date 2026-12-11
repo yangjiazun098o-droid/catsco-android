@@ -11,6 +11,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.platform.LocalContext
 import androidx.core.content.FileProvider
 import cc.catsco.android.BuildConfig
+import cc.catsco.android.ComposerPhotoLimit
 import cc.catsco.android.WorkspaceState
 import cc.catsco.android.WorkspaceViewModel
 import java.io.File
@@ -23,7 +24,9 @@ fun rememberMediaActions(state: WorkspaceState, model: WorkspaceViewModel): Medi
     val context = LocalContext.current
     var cameraUri by remember { mutableStateOf<android.net.Uri?>(null) }
     val file = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { it?.let(model::attach) }
-    val photo = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { it?.let(model::attach) }
+    val photo = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(ComposerPhotoLimit)) {
+        model.attachMany(it, ComposerPhotoLimit)
+    }
     val camera = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { success ->
         if (success) cameraUri?.let(model::attach)
         cameraUri = null

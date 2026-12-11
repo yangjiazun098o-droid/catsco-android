@@ -22,6 +22,13 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.content.MediaType
+import androidx.compose.foundation.content.consume
+import androidx.compose.foundation.content.contentReceiver
+import androidx.compose.foundation.content.hasMediaType
+import androidx.compose.foundation.text.input.TextFieldLineLimits
+import androidx.compose.foundation.text.input.TextFieldState
+import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.BlurEffect
@@ -676,7 +683,7 @@ internal fun workspaceBackdropBlur(drawer: DrawerState, drawerWidth: Int, agentB
                             start = { startVoice().also { voiceTargets.holding = it } },
                             move = { voiceTargets.selected = voiceTargets.hit(it) },
                             release = { model.completeVoiceInput(voiceTargets.release(it)) },
-                            cancel = { voiceTargets.reset(); model.discardVoiceInput() },
+                            cancel = { voiceTargets.reset(); model.completeVoiceInput(cc.catsco.android.data.VoiceDestination.Cancel) },
                         ),
                     )
                 }
@@ -771,7 +778,9 @@ internal fun workspaceBackdropBlur(drawer: DrawerState, drawerWidth: Int, agentB
                 Column(Modifier.fillMaxSize().then(bodyPadding)
                     .then(if (hasHeaderBackdrop) Modifier.hazeSource(headerBackdrop) else Modifier)) {
                     if (state.busy && state.stoppingTopic.isEmpty()) LinearProgressIndicator(Modifier.fillMaxWidth())
-                    state.notice?.let { notice -> TextButton(onClick = model::dismissError, modifier = Modifier.padding(horizontal = 8.dp)) { Text(notice, fontSize = 14.sp) } }
+                    if (!isConversation && state.page != "home") state.notice?.let { notice ->
+                        TextButton(onClick = model::dismissError, modifier = Modifier.padding(horizontal = 8.dp)) { Text(notice, fontSize = 14.sp) }
+                    }
                     if (state.taskCreationUncertain && state.page == "home") {
                         TextButton(onClick = { dialog = "retry-task" }) { Text("检查历史任务后重新创建") }
                     }
@@ -1087,7 +1096,7 @@ internal fun workspaceBackdropBlur(drawer: DrawerState, drawerWidth: Int, agentB
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
+@OptIn(ExperimentalLayoutApi::class, androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable internal fun Composer(
     state: WorkspaceState,
     model: WorkspaceViewModel,
@@ -1132,11 +1141,31 @@ internal fun workspaceBackdropBlur(drawer: DrawerState, drawerWidth: Int, agentB
     }
     val keyboard = LocalSoftwareKeyboardController.current
     val focusManager = androidx.compose.ui.platform.LocalFocusManager.current
+    val field = remember(state.session?.userId, state.session?.server, state.page) { TextFieldState(state.draft) }
+    var appliedDraft by remember(field) { mutableStateOf(state.draft) }
+    LaunchedEffect(field, state.draft) {
+        if (state.draft != appliedDraft) {
+            appliedDraft = state.draft
+            if (field.text.toString() != state.draft) field.setTextAndPlaceCursorAtEnd(state.draft)
+        }
+    }
+    LaunchedEffect(field) {
+        snapshotFlow { field.text.toString() }.collect { text ->
+            if (text != appliedDraft) {
+                appliedDraft = text
+                model.draft(text)
+            }
+        }
+    }
     val running = state.voiceCapture == null && state.conversationRunning && !state.preview
     val stopping = state.voiceCapture == null && state.page.startsWith("chat/") && state.stoppingTopic == state.page.removePrefix("chat/")
     val hasDraft = state.draft.isNotBlank() || state.attachments.isNotEmpty()
+    val currentIsAttempt = state.unconfirmedSend?.let {
+        state.draft == it.text && state.attachments == it.attachments && state.quote == it.quote
+    } == true
     val canSend = hasDraft && !state.busy && !state.sending &&
-        !state.uploading && !state.preview && !stopping && !state.voiceDraftProcessing && (state.page != "home" || state.employeeId.isNotBlank())
+        !state.uploading && state.failedAttachmentCount == 0 && (state.unconfirmedSend == null || currentIsAttempt) && !state.preview && !stopping &&
+        !state.voiceDraftProcessing && (state.page != "home" || state.employeeId.isNotBlank())
     val voiceMode = !hasDraft && !state.sending
     val voiceEnabled = state.voiceCapture != null || (!state.busy && !state.uploading && !state.sending && !state.preview &&
         !state.voiceDraftAvailable && !state.voiceDraftProcessing)
@@ -1184,6 +1213,37 @@ internal fun workspaceBackdropBlur(drawer: DrawerState, drawerWidth: Int, agentB
     Column(Modifier.navigationBarsPadding().windowInsetsPadding(imeInsets)
         .padding(horizontal = 10.dp, vertical = CatsCoMobileSpec.composerVerticalInset)) {
         aboveInput?.invoke()
+        state.notice?.takeIf { state.messageTarget > 0L || it != state.conversationNotice?.text }?.let {
+            ConversationFeedback(it, model::dismissError, Modifier.padding(horizontal = 12.dp))
+        }
+        state.unconfirmedSend?.takeUnless { state.sending }?.let { attempt ->
+            Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("发送待处理", color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelLarge)
+                    Text(attempt.text.ifBlank { attempt.attachments.firstOrNull()?.name.orEmpty() }, maxLines = 2,
+                        overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall)
+                }
+                TextButton(onClick = {
+                    model.continueEditingAfterSend()
+                    inputFocus.requestFocus()
+                    keyboard?.show()
+                }) { Text(if (currentIsAttempt) "编辑" else "放弃重试") }
+                TextButton(enabled = !state.uploading && state.pendingAttachments.isEmpty() && !stopping,
+                    onClick = model::retryFailedSend) { Text("重试发送") }
+            }
+        }
+        if (state.pendingAttachments.isNotEmpty() && !state.uploading) {
+            Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("${state.pendingAttachments.size} 个附件待上传", color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        style = MaterialTheme.typography.labelLarge)
+                    Text(state.pendingAttachments.first().name, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        style = MaterialTheme.typography.bodySmall)
+                }
+                TextButton(onClick = model::discardFailedAttachments) { Text("移除") }
+                TextButton(onClick = model::retryAttachments) { Text("重试上传") }
+            }
+        }
         if (projectName != null) Text(projectName, Modifier.padding(start = 14.dp, bottom = 6.dp),
             color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp)
         ComposerAttachmentLayout(
@@ -1238,16 +1298,30 @@ internal fun workspaceBackdropBlur(drawer: DrawerState, drawerWidth: Int, agentB
                                 tint = MaterialTheme.colorScheme.onSurface,
                             )
                         }
-                        BasicTextField(state.draft, model::draft, modifier = Modifier.weight(1f).then(inputGesture).focusRequester(inputFocus)
+                        BasicTextField(state = field, modifier = Modifier.weight(1f).then(inputGesture).focusRequester(inputFocus)
+                                .contentReceiver { content ->
+                                    if (state.preview || state.uploading || state.sending || !content.hasMediaType(MediaType.Image)) {
+                                        content
+                                    } else {
+                                        val images = mutableListOf<android.net.Uri>()
+                                        val remaining = content.consume { item ->
+                                            val uri = item.uri?.takeIf { it.scheme == "content" }
+                                            if (uri != null) images.add(uri)
+                                            uri != null
+                                        }
+                                        model.attachMany(images, cc.catsco.android.ComposerPhotoLimit)
+                                        remaining
+                                    }
+                                }
                                 .onFocusChanged {
                                     inputFocused = it.isFocused
                                     if (it.isFocused) onInputFocused()
-                                }.heightIn(min = 48.dp).padding(vertical = 11.dp), maxLines = 6,
+                                }.heightIn(min = 48.dp).padding(vertical = 11.dp), lineLimits = TextFieldLineLimits.MultiLine(maxHeightInLines = 6),
                                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                                keyboardActions = androidx.compose.foundation.text.KeyboardActions(onSend = { submit() }),
+                                onKeyboardAction = { submit() },
                                 textStyle = LocalTextStyle.current.copy(color = MaterialTheme.colorScheme.onSurface, fontSize = 17.sp),
-                                cursorBrush = androidx.compose.ui.graphics.SolidColor(Mint), decorationBox = { inner ->
-                                    if (state.draft.isEmpty()) ComposerPlaceholder(
+                                cursorBrush = androidx.compose.ui.graphics.SolidColor(Mint), decorator = { inner ->
+                                    if (field.text.isEmpty()) ComposerPlaceholder(
                                         label = when {
                                             state.page == "home" -> "描述你的任务"
                                             running -> "补充要求"

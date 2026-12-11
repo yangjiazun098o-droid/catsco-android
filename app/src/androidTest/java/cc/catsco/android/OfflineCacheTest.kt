@@ -7,10 +7,9 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
 import androidx.test.platform.app.InstrumentationRegistry
 import cc.catsco.android.data.AccountStorage
+import cc.catsco.android.data.KeystoreSessionStore
 import cc.catsco.android.data.chatMessage
-import cc.catsco.core.ServerAddress
-import cc.catsco.core.Session
-import cc.catsco.core.WorkspaceRepository
+import cc.catsco.core.*
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -26,6 +25,41 @@ import org.json.JSONObject
 import java.util.UUID
 
 class OfflineCacheTest {
+    @Test fun coldStartRestoresTheLastAccountConversationAndReadingPositionFromDisk() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val context = instrumentation.targetContext
+        val prefix = "cold-reading-${UUID.randomUUID()}"
+        val app = object : Application() {
+            init { attachBaseContext(context) }
+            override fun getSharedPreferences(name: String, mode: Int): SharedPreferences =
+                context.getSharedPreferences("$prefix.$name", mode)
+        }
+        val store = ViewModelStore()
+        val session = Session(ServerAddress.parse("https://example.invalid"), "fixture", "101", "测试")
+        val storage = AccountStorage(app)
+        val history = JSONObject("""{"seq_id":43,"from_uid":"101","content":"继续阅读的位置"}""")
+        KeystoreSessionStore(app).activate(session)
+        storage.saveWorkspace(session, Workspace(conversations = listOf(Conversation("grp_700", "上次打开"))))
+        storage.saveHistory(session, "grp_700", 43, listOf(chatMessage(history)))
+        storage.write(session, "last-conversation", """{"topic":"grp_700","message":43,"offset":18}""")
+        lateinit var model: WorkspaceViewModel
+        try {
+            instrumentation.runOnMainSync {
+                model = ViewModelProvider(store, ViewModelProvider.AndroidViewModelFactory(app))[WorkspaceViewModel::class.java]
+                model.foreground(false)
+            }
+            val reopened = runBlocking {
+                withTimeout(5_000) { model.state.first { it.page == "chat/grp_700" && it.messages.isNotEmpty() } }
+            }
+            assertEquals(ConversationReadingPosition("grp_700", 43, 18), reopened.readingPosition)
+            assertEquals("继续阅读的位置", reopened.messages.single().text)
+        } finally {
+            instrumentation.runOnMainSync { store.clear() }
+            context.deleteSharedPreferences("$prefix.encrypted_workspace")
+            context.deleteSharedPreferences("$prefix.encrypted_session")
+        }
+    }
+
     @Test fun reopeningARecentConversationReusesParsedMessagesWhileServerSyncs() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val context = instrumentation.targetContext

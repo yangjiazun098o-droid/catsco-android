@@ -1,11 +1,20 @@
 package cc.catsco.android
 
 import android.app.Application
+import android.content.ClipboardManager
+import android.content.ClipData
+import android.content.Intent
 import android.content.Context
 import android.content.SharedPreferences
 import android.os.Looper
 import android.widget.TextView
 import androidx.activity.compose.setContent
+import androidx.activity.compose.LocalActivityResultRegistryOwner
+import androidx.activity.result.ActivityResultRegistry
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContract
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.app.ActivityOptionsCompat
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.*
@@ -13,10 +22,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.toPixelMap
+import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.unit.dp
 import androidx.core.view.allViews
+import androidx.core.content.FileProvider
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
 import androidx.lifecycle.ViewModel
@@ -28,12 +39,16 @@ import cc.catsco.android.data.ApiFailure
 import cc.catsco.android.data.HttpWorkspaceRepository
 import cc.catsco.android.data.VoiceCapture
 import cc.catsco.android.data.VoiceDestination
+import cc.catsco.android.data.saveBackgroundNotices
 import cc.catsco.android.ui.CatsCoApp
 import cc.catsco.android.ui.CatsCoTheme
 import cc.catsco.android.ui.Composer
 import cc.catsco.android.ui.ComposerSendButton
 import cc.catsco.android.ui.ConversationScreen
 import cc.catsco.android.ui.MessageTextView
+import cc.catsco.android.ui.rememberMediaActions
+import cc.catsco.android.ui.WorkspaceNotification
+import cc.catsco.android.ui.WorkspaceNotificationKind
 import cc.catsco.core.*
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -59,6 +74,7 @@ import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
 import java.io.FileInputStream
+import java.io.File
 import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
@@ -80,11 +96,13 @@ class SendResponsivenessTest {
     private var response: suspend (String, JSONObject) -> String = { _, _ -> throw IOException("Local test failure") }
     private var historyResponse: (suspend (Map<String, String>) -> String)? = null
     private var conversationResponse: (suspend () -> List<Conversation>)? = null
+    private var uploadResponse: (suspend (String) -> String)? = null
 
     private fun show(home: Boolean = false, renderWorkspace: Boolean = false, runningConversation: Boolean = false,
-        connected: Boolean = false, liveRepository: HttpWorkspaceRepository? = null) {
+        connected: Boolean = false, liveRepository: HttpWorkspaceRepository? = null,
+        resultRegistry: ActivityResultRegistry? = null, reopenHomeDraft: Boolean = false) {
         instrumentation.uiAutomation.executeShellCommand(
-            "am start -W -n cc.catsco.android.debug/cc.catsco.android.MessageReviewActivity",
+            "am start -W -n ${instrumentation.targetContext.packageName}/cc.catsco.android.MessageReviewActivity",
         ).use { descriptor -> FileInputStream(descriptor.fileDescriptor).use { it.readBytes() } }
         instrumentation.waitForIdleSync()
         instrumentation.runOnMainSync {
@@ -102,6 +120,8 @@ class SendResponsivenessTest {
                 override suspend fun conversations(session: Session): List<Conversation> =
                     conversationResponse?.invoke() ?: workspace(session).conversations
                 override suspend fun renameConversation(session: Session, topicId: String, name: String) = Unit
+                override suspend fun upload(session: Session, file: File, name: String, mime: String, type: String): String =
+                    checkNotNull(uploadResponse)(name)
                 override suspend fun resource(session: Session, path: String, query: Map<String, String>, method: String, body: String?): String {
                     if (path == "/api/messages") historyResponse?.let { return it(query) }
                     if (path == "/api/messages") return if (runningConversation) {
@@ -111,7 +131,7 @@ class SendResponsivenessTest {
                     } else "{\"messages\":[]}"
                     val payload = JSONObject(body ?: "{}")
                     if (path == "/api/messages/send") {
-                        val saved = storage.draft(session, payload.getString("topic_id"))
+                        val saved = storage.draft(session, "send-attempt:${payload.getString("topic_id")}")
                         assertEquals(payload.getString("client_msg_id"), saved.clientId)
                         assertEquals(payload.getString("content"), saved.text)
                         requests.add(payload)
@@ -129,9 +149,14 @@ class SendResponsivenessTest {
             state.value = WorkspaceState(session = session, workspace = Workspace(employees = listOf(
                 Employee("9", "Agent", owner = true), Employee("10", "Alternate"),
             ), conversations = if (runningConversation) listOf(Conversation("grp_700", "Task", agentId = "9", active = true)) else emptyList()),
-                employeeId = "9", page = if (home || runningConversation) "home" else "chat/grp_700",
+                employeeId = "9", page = when {
+                    reopenHomeDraft -> "settings"
+                    home || runningConversation -> "home"
+                    else -> "chat/grp_700"
+                },
                 connection = if (connected) "已连接" else "未连接")
             if (runningConversation) model.openConversation("grp_700", "Task")
+            if (reopenHomeDraft) model.navigate("home")
             val host = ActivityLifecycleMonitorRegistry.getInstance().getActivitiesInStage(Stage.RESUMED)
                 .filterIsInstance<MessageReviewActivity>().single()
             host.setContent {
@@ -141,7 +166,16 @@ class SendResponsivenessTest {
                         if (renderWorkspace) CatsCoApp(current.copy(preview = true), model)
                         else Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.Bottom) {
                             if (runningConversation) ConversationScreen(current, model, Modifier.weight(1f))
-                            Composer(current, model, {}, {}, { model.send() })
+                            if (resultRegistry == null) Composer(current, model, {}, {}, { model.send() })
+                            else CompositionLocalProvider(LocalActivityResultRegistryOwner provides
+                                remember(resultRegistry) {
+                                    object : androidx.activity.result.ActivityResultRegistryOwner {
+                                        override val activityResultRegistry = requireNotNull(resultRegistry)
+                                    }
+                                }) {
+                                val media = rememberMediaActions(current, model)
+                                Composer(current, model, { if (it == "照片") media.photo() }, {}, { model.send() })
+                            }
                         }
                     }
                 }
@@ -195,10 +229,21 @@ class SendResponsivenessTest {
                 }
         }
         compose.runOnIdle { model.foreground(true) }
+        val firstModelNanos = java.util.concurrent.atomic.AtomicLong()
+        val observation = CoroutineScope(Dispatchers.Main.immediate).launch {
+            model.state.first { state -> state.messages.any { it.streaming && it.text == opening } }
+            firstModelNanos.set(android.os.SystemClock.elapsedRealtimeNanos())
+        }
         try {
             compose.waitUntil(15_000) { model.state.value.connection == "已连接" }
+            val requestedNanos = android.os.SystemClock.elapsedRealtimeNanos()
             signal(1)
             visibleBody(opening)
+            val visibleNanos = android.os.SystemClock.elapsedRealtimeNanos()
+            val modelNanos = firstModelNanos.get()
+            assertTrue("Expected a separately observable first reply update", modelNanos in requestedNanos..visibleNanos)
+            android.util.Log.i("CatsCoStreamQA", "port=$port firstReply: triggerToModelMs=${(modelNanos - requestedNanos) / 1_000_000.0} " +
+                "modelToVisibleMs=${(visibleNanos - modelNanos) / 1_000_000.0}")
             compose.onNodeWithTag("agent-stream-indicator").assertIsDisplayed()
             signal(2)
             visibleBody(middle)
@@ -222,6 +267,7 @@ class SendResponsivenessTest {
             assertFalse(model.state.value.messages.any { it.streaming })
             signal(5)
         } finally {
+            observation.cancel()
             compose.runOnIdle {
                 window.removeOnFrameMetricsAvailableListener(listener)
                 model.foreground(false)
@@ -266,14 +312,13 @@ class SendResponsivenessTest {
                         .put("metadata", JSONObject().put("stream_id", "live-reply").put("run_id", "live-run"))
                     assertTrue(connected.send(JSONObject().put("data", data).toString()))
                 }
-                fun waitForText(text: String) = compose.waitUntil(5_000) {
-                    compose.runOnIdle {
-                        val activity = ActivityLifecycleMonitorRegistry.getInstance().getActivitiesInStage(Stage.RESUMED)
-                            .filterIsInstance<MessageReviewActivity>().single()
-                        activity.window.decorView.allViews.filterIsInstance<TextView>()
-                            .count { it.isShown && it.text.toString() == text } == 1
-                    }
+                fun replyView(text: String) = compose.runOnIdle {
+                    val activity = ActivityLifecycleMonitorRegistry.getInstance().getActivitiesInStage(Stage.RESUMED)
+                        .filterIsInstance<MessageReviewActivity>().single()
+                    activity.window.decorView.allViews.filterIsInstance<MessageTextView>()
+                        .singleOrNull { it.isShown && it.visibleReplyText.toString() == text }
                 }
+                fun waitForText(text: String) = compose.waitUntil(5_000) { replyView(text) != null }
                 send(" ")
                 send("第一段")
                 waitForText("第一段")
@@ -281,9 +326,15 @@ class SendResponsivenessTest {
                 assertTrue(model.state.value.messages.any { it.streaming && it.streamId == "live-reply" })
                 send("，第二段")
                 waitForText("第一段，第二段")
+                val firstParagraph = replyView("第一段，第二段")
+                val longerParagraph = "继续补充一些细节。".repeat(160)
+                send("\n\n$longerParagraph")
+                waitForText(longerParagraph)
+                org.junit.Assert.assertSame(firstParagraph, replyView("第一段，第二段"))
                 assertTrue(model.state.value.messages.any { it.streaming && it.streamId == "live-reply" })
-                send("**第一段，第二段。**", sequence = 3)
+                send("**第一段，第二段。**\n\n$longerParagraph", sequence = 3)
                 waitForText("第一段，第二段。")
+                org.junit.Assert.assertSame(firstParagraph, replyView("第一段，第二段。"))
                 compose.onNodeWithTag("agent-stream-indicator").assertDoesNotExist()
                 assertFalse(model.state.value.messages.any { it.streaming })
             } finally {
@@ -298,6 +349,9 @@ class SendResponsivenessTest {
         val clientTls = HandshakeCertificates.Builder().addTrustedCertificate(certificate.certificate).build()
         val socket = CompletableFuture<WebSocket>()
         val command = CompletableFuture<JSONObject>()
+        historyResponse = {
+            """{"messages":[{"seq_id":1,"from_uid":"send-test","content":"先整理讨论"},{"seq_id":2,"from_uid":"10","content":"正在核对记录","metadata":{"run_id":"active-run"}}]}"""
+        }
         val initial = Conversation("grp_700", "Task", agentId = "9", active = true)
         val liveRun = ConversationRunStatus("grp_700", "active-run", "running", "", "", "10", 1_767_225_600_000L)
         var reportedConversation = initial
@@ -341,6 +395,8 @@ class SendResponsivenessTest {
                 connected.send("""{"ctrl":{"code":200,"params":{"task_status":{"topic_id":"grp_700","run_id":"active-run","source_uid":10,"state":"cancelled","updated_at":"2026-01-01T00:00:02Z"}}}}""")
                 compose.waitUntil(5_000) { model.state.value.notice == "任务已停止。" && !model.state.value.conversationRunning }
                 assertTrue(model.state.value.stoppingTopic.isEmpty())
+                assertEquals(ConversationNotice("任务已停止。", 2), model.state.value.conversationNotice)
+                compose.onNodeWithText("任务已停止。").assertIsDisplayed()
                 compose.onNodeWithContentDescription("停止生成").assertDoesNotExist()
                 assertTrue(requests.isEmpty())
             } finally {
@@ -856,7 +912,10 @@ class SendResponsivenessTest {
             }
             compose.waitUntil(5000) { model.state.value.voiceCapture == VoiceCapture.Recording && model.state.value.voiceWarning != null }
             Thread.sleep(350)
-            compose.runOnIdle { model.completeVoiceInput(VoiceDestination.Edit) }
+            compose.runOnIdle {
+                model.preserveVoiceInput()
+                model.completeVoiceInput(VoiceDestination.Cancel)
+            }
             compose.waitUntil(5000) { model.state.value.voiceDraftAvailable }
             assertTrue(storage.loadVoiceDraft(session, "new-task")!!.pcm.isNotEmpty())
             assertNull(storage.loadVoiceDraft(session.copy(userId = "another-user"), "new-task"))
@@ -871,6 +930,184 @@ class SendResponsivenessTest {
         } finally {
             storage.removeVoiceDraft(session, "new-task")
         }
+    }
+
+    @Test fun foregroundCatchupRunsAfterAnOlderHistoryAndConversationRequest() {
+        val staleHistory = CompletableDeferred<Unit>()
+        val staleRoster = CompletableDeferred<Unit>()
+        val initial = Conversation("grp_700", "Task", agentId = "9", active = true)
+        val desktop = Conversation("grp_701", "电脑新建任务", agentId = "9")
+        var rosterRequests = 0
+        var historyRequests = 0
+        conversationResponse = {
+            if (++rosterRequests == 1) { staleRoster.await(); listOf(initial) } else listOf(initial.copy(active = false), desktop)
+        }
+        historyResponse = {
+            if (++historyRequests == 1) {
+                staleHistory.await()
+                """{"messages":[{"seq_id":1,"from_uid":"send-test","content":"之前的任务"}]}"""
+            } else {
+                """{"messages":[{"seq_id":1,"from_uid":"send-test","content":"之前的任务"},{"seq_id":2,"from_uid":"9","content":"电脑端完成了回复"}]}"""
+            }
+        }
+        show(runningConversation = true)
+        compose.runOnIdle {
+            model.refreshConversations()
+            model.foreground(true)
+            assertEquals(1, historyRequests)
+            assertEquals(1, rosterRequests)
+            staleHistory.complete(Unit)
+            staleRoster.complete(Unit)
+        }
+        compose.waitUntil(5_000) { model.state.value.messages.any { it.sequence == 2L } &&
+            model.state.value.workspace.conversations.any { it.id == desktop.id } && !model.state.value.conversationRunning }
+    }
+
+    @Test fun aTaskNotificationLocatesThatRunAcrossHistoryPages() {
+        historyResponse = { query ->
+            when {
+                query["around_id"] == "31" -> """{"messages":[{"seq_id":31,"from_uid":"9","content":"通知对应的回复","metadata":{"run_id":"earlier"}}]}"""
+                query["before_id"] == "55" -> """{"messages":[{"seq_id":31,"from_uid":"9","content":"通知对应的回复","metadata":{"run_id":"earlier"}}]}"""
+                else -> """{"messages":[{"seq_id":55,"from_uid":"9","content":"另一个任务","metadata":{"run_id":"later"}}],"next_before_id":55,"has_more":true}"""
+            }
+        }
+        show(runningConversation = true)
+        compose.waitUntil(5_000) { model.state.value.messages.any { it.sequence == 55L } && !model.state.value.loadingMessages }
+        val item = WorkspaceNotification("grp_700", WorkspaceNotificationKind.Completed, "Task", "", "", "",
+            key = "earlier", sourceId = "9", finishedAt = System.currentTimeMillis(), runId = "earlier")
+        storage.saveBackgroundNotices(session, listOf(item))
+        val opened = CompletableDeferred<Boolean>()
+        compose.runOnIdle { CoroutineScope(Dispatchers.Main).launch { opened.complete(model.openSystemTaskNotice(item.key)) } }
+        compose.waitUntil(5_000) { opened.isCompleted }
+        compose.waitUntil(5_000) { model.state.value.messageTarget == 31L && model.state.value.messages.any { it.sequence == 31L } }
+        compose.onNodeWithText("任务结果").assertIsDisplayed()
+        compose.onNodeWithText("回到最新").performClick()
+        compose.waitUntil(5_000) { model.state.value.messageTarget == 0L && model.state.value.messages.any { it.sequence == 55L } }
+    }
+
+    @OptIn(androidx.compose.ui.test.ExperimentalTestApi::class)
+    @Test fun selectingAndPastingImagesKeepsSuccessfulUploadsAndRetriesOnlyTheFailure() {
+        val uploads = CopyOnWriteArrayList<String>()
+        uploadResponse = { name ->
+            uploads += name
+            if (name == "retry.png" && uploads.count { it == name } == 1) throw IOException("fixture disconnected")
+            JSONObject().put("name", name).put("mime_type", "image/png")
+                .put("url", "https://example.invalid/uploads/$name").toString()
+        }
+        val context = instrumentation.targetContext
+        val directory = File(context.cacheDir, "camera/${UUID.randomUUID()}").apply { mkdirs() }
+        fun image(name: String): android.net.Uri {
+            val file = File(directory, name)
+            val bitmap = android.graphics.Bitmap.createBitmap(1, 1, android.graphics.Bitmap.Config.ARGB_8888)
+            file.outputStream().use { bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it) }
+            bitmap.recycle()
+            return FileProvider.getUriForFile(context, "${context.packageName}.files", file)
+        }
+        try {
+            val first = image("first.png")
+            val retry = image("retry.png")
+            val clipboard = image("pasted.png")
+            var requestCode = 0
+            val picker = object : ActivityResultRegistry() {
+                override fun <I, O> onLaunch(code: Int, contract: ActivityResultContract<I, O>, input: I, options: ActivityOptionsCompat?) {
+                    assertTrue(contract is ActivityResultContracts.PickMultipleVisualMedia)
+                    assertEquals(ActivityResultContracts.PickVisualMedia.ImageOnly, (input as PickVisualMediaRequest).mediaType)
+                    requestCode = code
+                }
+            }
+            show(home = true, resultRegistry = picker)
+            compose.onNodeWithContentDescription("添加附件").performClick()
+            compose.onNodeWithText("照片").performClick()
+            compose.runOnIdle {
+                assertTrue(requestCode > 0)
+                val selection = ClipData.newUri(context.contentResolver, "测试图片", first)
+                selection.addItem(ClipData.Item(retry))
+                picker.dispatchResult(requestCode, android.app.Activity.RESULT_OK, Intent().apply { clipData = selection })
+            }
+            compose.waitUntil(5_000) { !model.state.value.uploading && model.state.value.failedAttachmentCount == 1 }
+            assertEquals(listOf("first.png"), model.state.value.attachments.map { it.name })
+            assertEquals("retry.png", storage.draft(session, "new-task").pendingAttachments.single().name)
+            assertTrue(File(directory, "retry.png").delete())
+            compose.runOnIdle { store.clear() }
+            show(home = true, reopenHomeDraft = true)
+            compose.onNodeWithText("retry.png").assertIsDisplayed()
+            compose.onNodeWithText("重试上传").performClick()
+            compose.waitUntil(5_000) { !model.state.value.uploading && model.state.value.attachments.size == 2 }
+            compose.onNode(hasSetTextAction()).performClick()
+            compose.runOnIdle {
+                context.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newUri(context.contentResolver, "测试图片", clipboard))
+            }
+            compose.onNode(hasSetTextAction()).performKeyInput {
+                keyDown(Key.CtrlLeft)
+                pressKey(Key.V)
+                keyUp(Key.CtrlLeft)
+            }
+            compose.waitUntil(5_000) { !model.state.value.uploading && model.state.value.attachments.size == 3 }
+            assertEquals(listOf("first.png", "retry.png", "retry.png", "pasted.png"), uploads)
+            assertEquals(listOf("first.png", "retry.png", "pasted.png"), model.state.value.attachments.map { it.name })
+        } finally {
+            directory.listFiles()?.forEach { it.delete() }
+            directory.delete()
+        }
+    }
+
+    @Test fun failedSendCanRetryItsOriginalIdAfterReopeningWithoutReplacingTheNextDraft() {
+        val firstDelivery = CompletableDeferred<Unit>()
+        response = { path, payload ->
+            check(path == "/api/messages/send")
+            if (requests.size == 1) {
+                firstDelivery.await()
+                throw IOException("fixture disconnected after sending")
+            }
+            """{"message":{"seq_id":12,"client_msg_id":"${payload.getString("client_msg_id")}"}}"""
+        }
+        show(runningConversation = true)
+        compose.runOnIdle { model.draft("第一条需要重试"); model.send() }
+        compose.waitUntil(5_000) { requests.size == 1 }
+        compose.runOnIdle { model.draft("第二条留在输入框"); firstDelivery.complete(Unit) }
+        compose.waitUntil(5_000) { !model.state.value.sending && model.state.value.unconfirmedSend != null &&
+            storage.draft(session, "grp_700").text == "第二条留在输入框" }
+        val clientId = requests.first().getString("client_msg_id")
+        compose.runOnIdle { store.clear() }
+        show(runningConversation = true)
+        assertEquals("第二条留在输入框", model.state.value.draft)
+        compose.onNodeWithText("第一条需要重试").assertIsDisplayed()
+        compose.onNodeWithText("重试发送").performClick()
+        compose.waitUntil(5_000) { requests.size == 2 && !model.state.value.sending }
+        assertEquals(clientId, requests.last().getString("client_msg_id"))
+        assertEquals("第一条需要重试", requests.last().getString("content"))
+        assertEquals("第二条留在输入框", model.state.value.draft)
+        assertNull(model.state.value.unconfirmedSend)
+    }
+
+    @Test fun systemShareCollectsDistinctContentUrisFromBothAndroidPayloads() {
+        val first = android.net.Uri.parse("content://album/first")
+        val second = android.net.Uri.parse("content://album/second")
+        val third = android.net.Uri.parse("content://album/third")
+        val intent = Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+            type = "image/*"
+            putParcelableArrayListExtra(Intent.EXTRA_STREAM, arrayListOf(first, second, android.net.Uri.parse("file:///sdcard/other.jpg")))
+            clipData = ClipData.newRawUri("图片", second).apply { addItem(ClipData.Item(third)) }
+        }
+        assertEquals(listOf(first, second, third), sharedAttachmentUris(intent))
+        assertEquals(listOf(first), sharedAttachmentUris(Intent(Intent.ACTION_SEND).putExtra(Intent.EXTRA_STREAM, first)))
+        assertTrue(sharedAttachmentUris(Intent(Intent.ACTION_VIEW).putExtra(Intent.EXTRA_STREAM, first)).isEmpty())
+    }
+
+    @Test fun reconnectClearsAnUnconfirmedSendWhenHistoryAlreadyHasItsReceipt() {
+        show(runningConversation = true)
+        compose.runOnIdle { model.draft("已送达但断网"); model.send() }
+        compose.waitUntil(5_000) { !model.state.value.sending && model.state.value.unconfirmedSend != null }
+        val clientId = requests.single().getString("client_msg_id")
+        compose.runOnIdle {
+            historyResponse = {
+                """{"messages":[{"seq_id":13,"from_uid":"send-test","client_msg_id":"$clientId","content":"已送达但断网"}]}"""
+            }
+            model.loadMessages(quiet = true)
+        }
+        compose.waitUntil(5_000) { model.state.value.unconfirmedSend == null && model.state.value.draft.isEmpty() }
+        assertEquals(1, requests.size)
+        compose.onNodeWithText("重试发送").assertDoesNotExist()
     }
 
     @Test fun projectTaskUsesItsOwnDraftAndIsAssignedBeforeSending() {

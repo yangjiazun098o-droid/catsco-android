@@ -1,6 +1,7 @@
 package cc.catsco.android
 
 import cc.catsco.android.data.conversation
+import cc.catsco.android.data.canAnnounce
 import cc.catsco.android.data.AccountStorage
 import cc.catsco.android.data.OutcomeCursor
 import cc.catsco.android.data.loadNotificationInbox
@@ -30,7 +31,14 @@ class WorkspaceNotificationTest {
         assertEquals("整理报告", first.title)
         assertEquals(WorkspaceNotificationKind.Completed, first.kind)
         val muted = conversation(JSONObject("""{"id":"grp_31","notifications_muted":true}"""))
-        assertNull(runNotification(status, muted, 0))
+        val silent = requireNotNull(runNotification(status, muted, 0))
+        assertEquals(first.key, silent.key)
+        assertTrue(silent.unread)
+        assertFalse(silent.canAnnounce(null))
+        assertFalse(silent.canAnnounce("home"))
+        assertFalse(first.canAnnounce("chat/grp_31"))
+        assertTrue(first.canAnnounce("chat/grp_32"))
+        assertTrue(first.canAnnounce(null))
         assertEquals(first.key, runNotification(status.copy(summary = "更新摘要"), task, 0)?.key)
         assertNull(runNotification(status.copy(state = "stale"), task, 0))
         assertNull(runNotification(status.copy(state = "cancelled"), task, 0))
@@ -55,12 +63,13 @@ class WorkspaceNotificationTest {
             val item = requireNotNull(runNotification(requireNotNull(conversationRunStatus(terminal)), task, 0))
             val cursor = OutcomeCursor(1_200_043, 78)
             storage.saveNotificationInbox(first, inbox.copy(items = listOf(item.copy(unread = false)), cursor = cursor))
-            storage.saveBackgroundNotices(first, listOf(item, item.copy(key = "background", title = "后台完成")))
+            storage.saveBackgroundNotices(first, listOf(item, item.copy(key = "background", title = "后台完成", silent = true)))
             val reopened = storage.loadNotificationInbox(first, 3000)
             assertEquals(cursor, reopened.cursor)
             assertEquals(2, reopened.items.size)
             assertFalse(reopened.items.single { it.key == item.key }.unread)
             assertEquals("后台完成", reopened.items.single { it.key == "background" }.title)
+            assertFalse(reopened.items.single { it.key == "background" }.canAnnounce("home"))
             assertNull(reopened.latestKey)
             val other = storage.loadNotificationInbox(second, 3000)
             assertTrue(other.items.isEmpty())

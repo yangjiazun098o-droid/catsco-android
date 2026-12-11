@@ -4,6 +4,7 @@ import android.Manifest
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.os.Build
 import android.os.SystemClock
 import androidx.annotation.RequiresPermission
 import cc.catsco.core.Session
@@ -16,6 +17,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withContext
@@ -37,7 +39,12 @@ internal enum class VoiceDestination { Cancel, Edit, Send }
 internal const val VoiceCharacterLimit = 4_000
 private const val PcmFrameBytes = 3_200
 internal const val VoiceDraftMaxBytes = PcmFrameBytes * 10 * 60 * 5
-internal data class VoiceRecognition(val text: String, val unsentAudio: ByteArray?, val warning: String?)
+internal data class VoiceRecognition(
+    val text: String,
+    val unsentAudio: ByteArray?,
+    val warning: String?,
+    val interrupted: Boolean = false,
+)
 
 internal fun String.voiceCharacterCount(): Int = codePointCount(0, length)
 
@@ -102,7 +109,7 @@ internal class VoiceTranscription(private val repository: HttpWorkspaceRepositor
             val captureFailure = capture.await()
             if (recorded.size() == 0 && captureFailure != null) throw captureFailure
             val recovery = if ((warning != null || captureFailure != null) && recorded.size() > 0) recorded.toByteArray() else null
-            VoiceRecognition(text, recovery, warning ?: captureFailure?.message)
+            VoiceRecognition(text, recovery, captureFailure?.message ?: warning, interrupted = captureFailure != null)
         } finally {
             capture.cancel()
             frames.cancel()
@@ -319,6 +326,7 @@ internal class VoiceTranscription(private val repository: HttpWorkspaceRepositor
         val minimumBuffer = AudioRecord.getMinBufferSize(sampleRate, channel, encoding)
         if (minimumBuffer <= 0) throw VoiceTranscriptionFailure("麦克风暂时不可用，请重试。")
         val recorder = AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, sampleRate, channel, encoding, maxOf(minimumBuffer, bytes.size * 2))
+        var filled = 0
         try {
             if (recorder.state != AudioRecord.STATE_INITIALIZED) throw VoiceTranscriptionFailure("麦克风暂时不可用，请重试。")
             currentCoroutineContext().ensureActive()
@@ -326,25 +334,42 @@ internal class VoiceTranscription(private val repository: HttpWorkspaceRepositor
             recorder.startRecording()
             if (recorder.recordingState != AudioRecord.RECORDSTATE_RECORDING) throw VoiceTranscriptionFailure("无法开始录音，请检查麦克风。")
             withContext(Dispatchers.Main.immediate) { onAudioReady() }
-            var filled = 0
+            var routeId = recorder.routedDevice?.id
+            var lastSamplesAt = SystemClock.elapsedRealtime()
+            var nextRouteCheckAt = lastSamplesAt
             while (!stop.isCompleted) {
                 currentCoroutineContext().ensureActive()
+                val now = SystemClock.elapsedRealtime()
+                if (now >= nextRouteCheckAt) {
+                    nextRouteCheckAt = now + 200
+                    if (Build.VERSION.SDK_INT >= 29 && recorder.activeRecordingConfiguration?.isClientSilenced == true) {
+                        throw VoiceTranscriptionFailure("麦克风被系统中断。")
+                    }
+                    val routed = recorder.routedDevice?.id
+                    if (routeId != null && routed != null && routed != routeId) {
+                        throw VoiceTranscriptionFailure("麦克风已切换。")
+                    }
+                    if (routed != null) routeId = routed
+                }
                 val count = recorder.read(frame, filled, frame.size - filled, AudioRecord.READ_NON_BLOCKING)
-                if (count < 0) throw VoiceTranscriptionFailure("录音已中断，请重试。")
+                if (count < 0 || count == 0 && now - lastSamplesAt > 2_000) {
+                    throw VoiceTranscriptionFailure("录音已中断。")
+                }
                 if (count == 0) {
                     delay(12)
                     continue
                 }
+                lastSamplesAt = now
                 filled += count
                 if (filled == frame.size) {
                     val level = publishFrame(frames, recorded, frame, bytes, filled)
-                    withContext(Dispatchers.Main.immediate) { onLevel(level) }
                     filled = 0
+                    withContext(Dispatchers.Main.immediate) { onLevel(level) }
                     if (recorded.size() >= VoiceDraftMaxBytes) stop.complete(Unit)
                 }
             }
-            if (filled > 0) publishFrame(frames, recorded, frame, bytes, filled)
         } finally {
+            if (filled > 0 && currentCoroutineContext().isActive) publishFrame(frames, recorded, frame, bytes, filled)
             if (recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING) runCatching { recorder.stop() }
             recorder.release()
         }
