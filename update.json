@@ -2,15 +2,15 @@
   {
     "assets": [
       {
-        "size": 46795176,
         "state": "uploaded",
-        "digest": "sha256:8569c0e0bc30fe72d966c106312648c56f24235b5e1713caa11377b856c4ed7c",
-        "browser_download_url": "https://github.com/yangjiazun098o-droid/catsco-android/releases/download/v0.1.0-preview.41/CatsCo-Android-Preview.apk",
+        "size": 45711790,
+        "digest": "sha256:4e44806f69caa8094617865a26e5b21ff74aeba50ccdfbe9b5710df991541d0e",
+        "browser_download_url": "https://github.com/yangjiazun098o-droid/catsco-android/releases/download/v0.1.0-preview.42/CatsCo-Android-Preview.apk",
         "name": "CatsCo-Android-Preview.apk"
       }
     ],
     "prerelease": true,
     "draft": false,
-    "tag_name": "v0.1.0-preview.41"
+    "tag_name": "v0.1.0-preview.42"
   }
 ]
