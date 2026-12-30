@@ -118,7 +118,7 @@ class MenuLayoutTest {
         val trigger = compose.onNodeWithContentDescription("更多操作")
         val triggerBounds = trigger.fetchSemanticsNode().boundsInRoot
         trigger.performClick()
-        val labels = listOf("我的电脑", "新建任务", "文件与应用", "刷新")
+        val labels = listOf("设备管理", "新建任务", "文件与应用", "刷新")
         labels.forEach { label ->
             compose.onNodeWithText(label).assertIsDisplayed().assertHeightIsEqualTo(48.dp)
             compose.onNodeWithText(label, useUnmergedTree = true)
@@ -143,7 +143,7 @@ class MenuLayoutTest {
         panel.assertDoesNotExist()
         assertEquals(triggerBounds, trigger.fetchSemanticsNode().boundsInRoot)
         trigger.performClick()
-        compose.onNodeWithText("我的电脑").performClick()
+        compose.onNodeWithText("设备管理").performClick()
         compose.runOnIdle { assertEquals(1, computers); assertFalse(expanded); expanded = true }
         compose.onNodeWithText("刷新").performClick()
         compose.runOnIdle { assertTrue(refreshed); assertFalse(expanded) }
@@ -185,7 +185,7 @@ class MenuLayoutTest {
             }
         }
         captureContextMenu("capsule-large-type")
-        checkLabels(listOf("我的电脑", "新建任务", "文件与应用", "刷新"))
+        checkLabels(listOf("设备管理", "新建任务", "文件与应用", "刷新"))
         compose.runOnIdle { messageMenu = true }
         checkLabels(listOf("引用", "复制全文", "重新生成"))
         captureContextMenu("message-large-type")

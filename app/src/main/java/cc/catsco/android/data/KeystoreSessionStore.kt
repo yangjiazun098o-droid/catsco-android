@@ -32,6 +32,8 @@ class KeystoreSessionStore(context: Context) : SessionStore {
                 .setBlockModes(KeyProperties.BLOCK_MODE_GCM).setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).build())
         }.generateKey()
     }
+    internal fun hasSavedAccounts(): Boolean = prefs.contains("value")
+
     override fun read(): Session? = readAccounts().firstOrNull()
 
     internal fun readAccounts(): List<Session> = synchronized(lock) { readLocked() }

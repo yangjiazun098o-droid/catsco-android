@@ -244,6 +244,7 @@ internal fun CatsCoHeaderGlass(
     opacity: () -> Float = { 1f },
 ) {
     val surface = MaterialTheme.colorScheme.background
+    val hardware = androidx.compose.ui.platform.LocalView.current.isHardwareAccelerated
     val style = HazeStyle(
         backgroundColor = if (overWallpaper) Color.Transparent else surface,
         tint = HazeTint(surface.copy(alpha = if (overWallpaper) .10f else .68f)),
@@ -257,6 +258,7 @@ internal fun CatsCoHeaderGlass(
         val layer = measurable.measure(constraints.copy(minHeight = effectHeight, maxHeight = effectHeight))
         layout(constraints.maxWidth, constraints.maxHeight) { layer.place(0, 0) }
     }.hazeEffect(state = backdrop, style = style) {
+        if (!hardware) blurEnabled = false
         alpha = opacity()
         inputScale = HazeInputScale.Fixed(.67f)
         mask = androidx.compose.ui.graphics.Brush.verticalGradient(
@@ -278,7 +280,7 @@ internal fun CatsCoSidebarFieldSurface(
     content: @Composable () -> Unit,
 ) {
     val glassTint = MaterialTheme.colorScheme.surfaceContainerHigh
-    val liveBackdrop = glass && LocalSidebarHistoryBackdrop.current
+    val liveBackdrop = glass && LocalSidebarHistoryBackdrop.current && androidx.compose.ui.platform.LocalView.current.isHardwareAccelerated
     val glassStyle = HazeStyle(
         backgroundColor = MaterialTheme.colorScheme.surfaceContainerLow,
         tint = HazeTint(glassTint.copy(alpha = .60f)),
@@ -442,7 +444,7 @@ fun CatsCoHeaderActionMenu(
                         }
                     }
                     listOf(
-                        Triple("我的电脑", R.drawable.e_computer, onComputer),
+                        Triple("设备管理", R.drawable.e_computer, onComputer),
                         Triple("新建任务", R.drawable.e_new_task, onNewTask),
                         Triple("文件与应用", R.drawable.e_cloud, onCloudFiles),
                         Triple("刷新", R.drawable.e_refresh, onRefresh),

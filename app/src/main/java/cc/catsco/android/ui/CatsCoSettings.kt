@@ -80,7 +80,7 @@ internal fun NativeSettings(
                 SettingsEntry("员工管理", R.drawable.ic_employee_badge),
                 SettingsEntry("定制 Agent", R.drawable.e_sparkle),
                 SettingsEntry("联系人与群组", R.drawable.e_people),
-                SettingsEntry("我的电脑", R.drawable.e_computer),
+                SettingsEntry("设备管理", R.drawable.e_computer),
                 SettingsEntry("云托管", R.drawable.e_cloud),
             ), open)
         }

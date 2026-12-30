@@ -367,7 +367,7 @@ internal fun workspaceBackdropBlur(drawer: DrawerState, drawerWidth: Int, agentB
                 drawerContentColor = MaterialTheme.colorScheme.onSurface,
             ) {
                 Row(Modifier.fillMaxWidth().height(60.dp).padding(horizontal = CatsCoMobileSpec.sidebarGutter), verticalAlignment = Alignment.CenterVertically) {
-                    CatsCoWordmark(Modifier.offset(x = 3.dp).width(88.dp).height(22.dp))
+                    if (LocalQingjian.current != null) QingjianBrand() else CatsCoWordmark(Modifier.offset(x = 3.dp).width(88.dp).height(22.dp))
                     Spacer(Modifier.weight(1f))
                     CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides 40.dp) {
                         val actionTarget = Modifier.size(width = 40.dp, height = CatsCoMobileSpec.minimumTouchTarget)
@@ -572,6 +572,8 @@ internal fun workspaceBackdropBlur(drawer: DrawerState, drawerWidth: Int, agentB
                 modifier = workspaceBackdropBlur(drawer, drawerWidth, agentBlur),
             ) {
             val showWallpaper = showTaskMenu && wallpaper.revision != null
+            val scenic = showTaskMenu && !showWallpaper && LocalQingjian.current != null
+            if (scenic) QingjianSky(Modifier.matchParentSize(), subtle = isConversation)
             val hasHeaderBackdrop = state.page != "home" && !libraryContent
             var messagesBehindHeader by remember(state.page) { mutableStateOf(false) }
             val backgroundInk = wallpaperContrast.takeIf { showWallpaper }
@@ -583,7 +585,7 @@ internal fun workspaceBackdropBlur(drawer: DrawerState, drawerWidth: Int, agentB
                     .then(if (hasHeaderBackdrop) Modifier.hazeSource(headerBackdrop, zIndex = -1f) else Modifier))
             }
             Scaffold(Modifier.fillMaxSize(),
-                containerColor = if (showWallpaper) Color.Transparent else MaterialTheme.colorScheme.background, topBar = {
+                containerColor = if (showWallpaper || scenic) Color.Transparent else MaterialTheme.colorScheme.background, topBar = {
                 Box {
                     if (hasHeaderBackdrop && isConversation) {
                         CatsCoConversationHeaderGlass(headerBackdrop, messagesBehindHeader, Modifier.matchParentSize(), showWallpaper)
@@ -755,6 +757,7 @@ internal fun workspaceBackdropBlur(drawer: DrawerState, drawerWidth: Int, agentB
                                         .height(maxHeight).catsCoRefreshTranslation(homeRefresh).testTag("home-refresh-surface"),
                                     foreground = backgroundInk?.let { if (it.centerDarkInk) Color.Black else Color.White },
                                     onEmployeeSettings = model::showAgentSettings,
+                                    onWeather = model::appearance,
                                     imageLoader = model.accountImages,
                                     onPickerVisibility = { homeAgentPickerVisible = it },
                                     onPressActive = { homeAgentPressActive = it },
@@ -797,7 +800,7 @@ internal fun workspaceBackdropBlur(drawer: DrawerState, drawerWidth: Int, agentB
                         "accounts" -> SavedAccountsScreen(state, model.accountImages, model::switchAccount) { model.navigate("add-account") }
                         "add-account" -> Login(state, model, addingAccount = true)
                         "appearance" -> CompositionLocalProvider(LocalConversationBubbleTones provides bubbleTones) {
-                            PersonalizationSettings(state.appearance, wallpaper, model::appearance,
+                            PersonalizationSettings(state.appearance, wallpaper, model::selectTheme, model::appearance,
                                 onWallpaper = { model.navigate("wallpaper") },
                                 onBubbleSelected = { mine, tone ->
                                     bubbleTones = if (mine) bubbleTones.copy(user = tone) else bubbleTones.copy(agent = tone)
@@ -825,7 +828,7 @@ internal fun workspaceBackdropBlur(drawer: DrawerState, drawerWidth: Int, agentB
                                 }
                                 "打开 WebApp" -> state.session?.server?.value?.let(model::openUrl)
                                 "appearance" -> model.navigate("appearance")
-                                else -> model.navigate(mapOf("个人资料" to "profile", "套餐与权益" to "commercial", "消息通知" to "notifications", "实时活动与组件" to "surfaces", "我的电脑" to "devices", "云托管" to "cloud-workers", "联系人与群组" to "contacts", "离线与分享草稿" to "offline", "定制 Agent" to "service-agents", "员工管理" to "agents", "模型用量" to "usage", "模型访问凭证" to "relay-key", "服务器" to "server", "反馈" to "feedback")[entry] ?: "settings")
+                                else -> model.navigate(mapOf("个人资料" to "profile", "套餐与权益" to "commercial", "消息通知" to "notifications", "实时活动与组件" to "surfaces", "设备管理" to "devices", "云托管" to "cloud-workers", "联系人与群组" to "contacts", "离线与分享草稿" to "offline", "定制 Agent" to "service-agents", "员工管理" to "agents", "模型用量" to "usage", "模型访问凭证" to "relay-key", "服务器" to "server", "反馈" to "feedback")[entry] ?: "settings")
                             }
                         }
                         else -> if (isConversation) {
@@ -1074,21 +1077,25 @@ internal fun workspaceBackdropBlur(drawer: DrawerState, drawerWidth: Int, agentB
 
 @Composable fun TaskHome(state: WorkspaceState, onEmployeeSelected: (String) -> Unit, modifier: Modifier = Modifier,
     onEmployeeSettings: (String) -> Unit = {}, imageLoader: coil.ImageLoader? = null, onPickerVisibility: (Boolean) -> Unit = {},
-    onPressActive: (Boolean) -> Unit = {}, foreground: Color? = null) {
+    onPressActive: (Boolean) -> Unit = {}, foreground: Color? = null, onWeather: (String) -> Unit = {}) {
     CompositionLocalProvider(LocalContentColor provides (foreground ?: LocalContentColor.current)) {
         BoxWithConstraints(modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             val availableHeight = maxHeight
-            val compact = availableHeight < 260.dp
-            val upwardOffset = if (compact) 0.dp else availableHeight * .11f
+            val scene = LocalQingjian.current
+            val compact = availableHeight < (if (scene != null) 350.dp else 260.dp) || androidx.compose.ui.platform.LocalDensity.current.fontScale > 1.35f
+            val upwardOffset = if (compact) 0.dp else availableHeight * (if (scene != null) .05f else .11f)
             Column(
                 Modifier.offset(y = -upwardOffset).padding(horizontal = 16.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(if (compact) 12.dp else 16.dp),
             ) {
+                if (scene != null && availableHeight >= 228.dp) QingjianWeather(scene, onWeather)
                 CatsCoHomeAgent(state.workspace.employees, state.employeeId, onEmployeeSelected,
                     onSettings = onEmployeeSettings, session = state.session, imageLoader = imageLoader,
                     compact = compact, onPickerVisibility = onPickerVisibility, onPressActive = onPressActive)
-                if (availableHeight >= 180.dp) {
+                if (scene != null && availableHeight >= 320.dp && !compact) {
+                    QingjianGreeting(scene, state.session?.name.orEmpty())
+                } else if (scene == null && availableHeight >= 180.dp) {
                     CatsCoHomeGreeting(state.session?.name.orEmpty(), Modifier.offset(y = (-6).dp).padding(bottom = 12.dp))
                 }
             }
@@ -1323,7 +1330,7 @@ internal fun workspaceBackdropBlur(drawer: DrawerState, drawerWidth: Int, agentB
                                 cursorBrush = androidx.compose.ui.graphics.SolidColor(Mint), decorator = { inner ->
                                     if (field.text.isEmpty()) ComposerPlaceholder(
                                         label = when {
-                                            state.page == "home" -> "描述你的任务"
+                                            state.page == "home" -> if (LocalQingjian.current != null) "想让小巴帮你做什么？" else "描述你的任务"
                                             running -> "补充要求"
                                             else -> "发送消息"
                                         },

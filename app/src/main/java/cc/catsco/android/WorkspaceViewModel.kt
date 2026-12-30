@@ -1,6 +1,7 @@
 package cc.catsco.android
 
 import android.app.Application
+import cc.catsco.core.MobileAppearance
 import android.Manifest
 import android.content.pm.PackageManager
 import android.net.ConnectivityManager
@@ -165,12 +166,22 @@ class WorkspaceViewModel internal constructor(application: Application, private 
     private val storage = AccountStorage(application)
     private val preferences = application.getSharedPreferences("appearance", 0)
     private val attachmentFiles = AttachmentFiles(java.io.File(application.cacheDir, "shared-attachments"), live.client)
+    internal val phoneTransport: okhttp3.WebSocket.Factory get() = live.client
     val accountImages = coil.ImageLoader.Builder(application)
         .okHttpClient(live.client)
         .components { add(coil.decode.SvgDecoder.Factory()) }
         .build()
     private var repository: WorkspaceRepository = live
-    private val mutable = MutableStateFlow(WorkspaceState(restoringSession = true, appearance = preferences.getString("mode", "system") ?: "system"))
+    // Choose the default once, before sign-in. A new user's second launch
+    // must not fall back to system mode just because an account now exists.
+    private fun initialAppearance(): String {
+        val stored = preferences.getString("mode", null)
+        val mode = MobileAppearance.restore(stored, existingAccount = vault.hasSavedAccounts())
+        if (stored != mode) preferences.edit().putString("mode", mode).apply()
+        return mode
+    }
+
+    private val mutable = MutableStateFlow(WorkspaceState(restoringSession = true, appearance = initialAppearance()))
     val state = mutable.asStateFlow()
     private val notificationInbox = MutableStateFlow(WorkspaceNotificationInbox())
     internal val notifications = notificationInbox.asStateFlow()
@@ -2530,9 +2541,17 @@ class WorkspaceViewModel internal constructor(application: Application, private 
         else -> error.message ?: "无法完成操作，请重试。"
     }
 
+    fun selectTheme(mode: String) {
+        val selected = if (mode == MobileAppearance.SUNNY)
+            MobileAppearance.lastWeather(preferences.getString("qingjian_weather", null)) else mode
+        appearance(selected)
+    }
+
     fun appearance(mode: String) {
-        if (mode !in setOf("system", "light", "dark")) return
-        preferences.edit().putString("mode", mode).apply()
+        if (mode !in MobileAppearance.supported) return
+        val editor = preferences.edit().putString("mode", mode)
+        if (mode in MobileAppearance.weather) editor.putString("qingjian_weather", mode)
+        editor.apply()
         mutable.update { it.copy(appearance = mode) }
     }
 

@@ -71,13 +71,14 @@ internal fun conversationBubbleTextColor(mine: Boolean): Color {
 
 internal const val PersonalizationTitle = "个性化"
 
-private val themeOptions = listOf("system" to "跟随系统", "light" to "浅色", "dark" to "深色")
+private val themeOptions = listOf("qingjian" to "晴间", "system" to "跟随系统", "light" to "浅色", "dark" to "深色")
 
 @Composable
 internal fun PersonalizationSettings(
     mode: String,
     wallpaper: ConversationWallpaperStore,
     onThemeSelected: (String) -> Unit,
+    onWeatherSelected: (String) -> Unit,
     onWallpaper: () -> Unit,
     onBubbleSelected: (Boolean, BubbleTone) -> Unit,
 ) {
@@ -113,14 +114,23 @@ internal fun PersonalizationSettings(
                 }
             }
         }
-        SettingsGroup("界面", listOf(
-            SettingsEntry("主题", R.drawable.e_contrast,
-                value = themeOptions.firstOrNull { it.first == mode }?.second ?: themeOptions.first().second,
-                options = themeOptions),
-            SettingsEntry("会话壁纸", R.drawable.e_image,
-                value = if (wallpaper.revision == null) "默认" else "自定义", action = "wallpaper"),
-        )) { choice ->
-            if (choice == "wallpaper") onWallpaper() else onThemeSelected(choice)
+        val scene = QingjianScene.from(mode)
+        SettingsGroup("界面", buildList {
+            add(SettingsEntry("主题", R.drawable.e_contrast,
+                value = if (scene != null) "晴间" else themeOptions.firstOrNull { it.first == mode }?.second ?: "跟随系统",
+                options = themeOptions))
+            if (scene != null) {
+                add(SettingsEntry("晴间天气", R.drawable.e_contrast, value = scene.label,
+                    options = QingjianScene.entries.map { "weather/" + it.key to it.label }))
+            }
+            add(SettingsEntry("会话壁纸", R.drawable.e_image,
+                value = if (wallpaper.revision == null) "默认" else "自定义", action = "wallpaper"))
+        }) { choice ->
+            when {
+                choice == "wallpaper" -> onWallpaper()
+                choice.startsWith("weather/") -> onWeatherSelected(choice.substringAfter('/'))
+                else -> onThemeSelected(choice)
+            }
         }
         val choices = BubbleTone.entries
         SettingsGroup("聊天气泡", listOf(

@@ -24,7 +24,8 @@ internal fun CatsCoSessionSplash() {
         contentAlignment = Alignment.Center,
     ) {
         Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(14.dp)) {
-            CatsCoWordmark(Modifier.size(width = 128.dp, height = 32.dp))
+            if (LocalQingjian.current != null) QingjianBrand(large = true)
+            else CatsCoWordmark(Modifier.size(width = 128.dp, height = 32.dp))
             Text(
                 "把想象变成现实",
                 style = MaterialTheme.typography.bodyMedium,

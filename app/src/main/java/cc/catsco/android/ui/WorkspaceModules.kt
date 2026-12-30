@@ -70,7 +70,7 @@ fun moduleTitle(page: String): String = when {
     page == "commercial-topup" -> "点数充值"
     page.startsWith("commercial-order/") -> "订单详情"
     page == "appearance" -> PersonalizationTitle
-    else -> mapOf("apps" to "应用", "skills" to "SkillHub", "devices" to "我的电脑", "device-audit" to "连接记录", "desktop-connect" to "连接电脑", "profile" to "个人资料", "usage" to "模型用量", "commercial" to "套餐与权益", "redeem" to "兑换邀请码", "orders" to "订单记录", "relay-key" to "模型访问凭证", "files" to "云端文件", "agents" to "员工管理", "contacts" to "联系人与群组", "people-search" to "添加好友", "message-search" to "搜索消息", "service-agents" to "定制 Agent", "cloud-workers" to "云托管", "notifications" to "消息通知", "surfaces" to "桌面组件", "offline" to "缓存与草稿", "feedback" to "反馈", "server" to "服务器")[page] ?: "CatsCo"
+    else -> mapOf("apps" to "应用", "skills" to "SkillHub", "devices" to "设备管理", "device-audit" to "连接记录", "desktop-connect" to "连接电脑", "profile" to "个人资料", "usage" to "模型用量", "commercial" to "套餐与权益", "redeem" to "兑换邀请码", "orders" to "订单记录", "relay-key" to "模型访问凭证", "files" to "云端文件", "agents" to "员工管理", "contacts" to "联系人与群组", "people-search" to "添加好友", "message-search" to "搜索消息", "service-agents" to "定制 Agent", "cloud-workers" to "云托管", "notifications" to "消息通知", "surfaces" to "桌面组件", "offline" to "缓存与草稿", "feedback" to "反馈", "server" to "服务器")[page] ?: "CatsCo"
 }
 
 @Composable
@@ -90,6 +90,12 @@ fun WorkspaceModuleScreen(state: WorkspaceState, model: WorkspaceViewModel, init
         return
     }
     Column(Modifier.fillMaxSize()) {
+        val session = state.session
+        if (page == "devices" && session != null && !state.preview) {
+            key(session.server.value, session.userId, state.localDataEpoch) {
+                PhoneReceiverPanel(session, model)
+            }
+        }
         val searchable = page in setOf("skills", "people-search", "message-search")
         if (state.resource.loaded || searchable) Box(Modifier.fillMaxWidth().height(2.dp)) {
             if (state.resource.loading) LinearProgressIndicator(Modifier.fillMaxWidth())
@@ -121,13 +127,13 @@ fun WorkspaceModuleScreen(state: WorkspaceState, model: WorkspaceViewModel, init
                 empty = "还没有文件", emptyDescription = "此范围内的 Agent 生成或接收文件后，会在这里显示。", detail = { fileDescription(it, state) },
                 onClick = { model.openAttachment(attachment(it.optJSONObject("attachment") ?: it)) })
             page == "devices" -> ComputerConnections(state, model, value.objects("devices"))
-            page.startsWith("select-device/") -> Records(value.objects("devices"), R.drawable.e_computer, empty = "没有可供此任务使用的电脑", detail = { if (it.optBoolean("routable")) "在线" else "不可用" },
+            page.startsWith("select-device/") -> Records(value.objects("devices"), R.drawable.e_computer, empty = "没有可供此任务使用的设备", detail = { if (it.optBoolean("routable")) "在线" else "不可用" },
                 trailing = { device ->
                     val id = device.first("deviceId", "device_id")
                     CatsCoSecondaryButton(enabled = device.optBoolean("routable") && !state.busy && !value.isNull("revision"), onClick = { model.action { session ->
                         val topic = page.removePrefix("select-device/")
                         model.request(session, "/api/conversations/device-selection", mapOf("topic_id" to topic, "agent_id" to model.agentFor(topic)), "POST", JSONObject().put("device_id", id).put("expected_revision", value.get("revision")))
-                        model.notice("电脑选择已保存。")
+                        model.notice("设备选择已保存。")
                         model.loadResource()
                     } }) { Text(if (value.optString("selected_device_id") == id) "已选择" else "选择") }
                 })
@@ -679,7 +685,7 @@ private fun ComputerConnections(state: WorkspaceState, model: WorkspaceViewModel
         header = {
             Column(verticalArrangement = Arrangement.spacedBy(24.dp)) {
                 if (devices.isEmpty()) ModuleSection {
-                    ModuleEmpty("还没有连接电脑", "在电脑上打开 CatsCo Runtime，连接并授权后，员工可以在这台电脑上执行任务。", icon = R.drawable.e_computer)
+                    ModuleEmpty("还没有连接设备", "在电脑上打开 CatsCo Runtime，连接并授权后，员工可以在这台电脑上执行任务。", icon = R.drawable.e_computer)
                 }
                 ModuleSection("电脑连接", spacing = 0.dp, contentPadding = PaddingValues(0.dp)) {
                     val panels = listOf("连接电脑" to R.drawable.e_add, "连接记录" to R.drawable.e_refresh, "云托管" to R.drawable.e_cloud)

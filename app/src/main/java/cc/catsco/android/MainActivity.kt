@@ -76,13 +76,14 @@ class MainActivity : ComponentActivity() {
                     }
                 }
             }
-            val dark = when (state.appearance) { "light" -> false; "dark" -> true; else -> isSystemInDarkTheme() }
+            val dark = cc.catsco.android.ui.QingjianScene.from(state.appearance)?.night
+                ?: when (state.appearance) { "light" -> false; "dark" -> true; else -> isSystemInDarkTheme() }
             LaunchedEffect(dark) {
                 val transparent = android.graphics.Color.TRANSPARENT
                 val bars = if (dark) SystemBarStyle.dark(transparent) else SystemBarStyle.light(transparent, transparent)
                 enableEdgeToEdge(statusBarStyle = bars, navigationBarStyle = bars)
             }
-            CatsCoTheme(dark = dark) {
+            CatsCoTheme(dark = dark, appearance = state.appearance) {
                 if (state.restoringSession) {
                     CatsCoSessionSplash()
                 } else if (state.session == null || state.preview) {

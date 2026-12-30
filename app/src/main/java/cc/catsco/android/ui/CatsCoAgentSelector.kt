@@ -111,7 +111,7 @@ internal fun CatsCoHomeAgent(
     }
     LaunchedEffect(employee) { if (employee == null) expanded = false }
     if (employee == null) {
-        Text("暂无可用 Agent", modifier.padding(16.dp), fontSize = 15.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(if (LocalQingjian.current != null) "还没有可用的助手" else "暂无可用 Agent", modifier.padding(16.dp), fontSize = 15.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
         return
     }
     val employeeIds = remember(employees) { employees.map { it.id } }
@@ -164,7 +164,9 @@ private fun AgentIdentity(employee: Employee, session: Session?, images: ImageLo
     val shape = RoundedCornerShape(if (compact) 14.dp else 20.dp)
     val avatar: @Composable () -> Unit = {
         Box(Modifier.size(if (compact) 48.dp else 80.dp)) {
-            CatsCoAccountAvatar(session?.copy(avatarUrl = employee.avatarUrl), images,
+            if (LocalQingjian.current != null && employee.avatarUrl.isBlank()) {
+                QingjianCat(Modifier.fillMaxSize())
+            } else CatsCoAccountAvatar(session?.copy(avatarUrl = employee.avatarUrl), images,
                 Modifier.fillMaxSize().shadow(6.dp, shape), shape, R.drawable.ic_employee_badge)
             Box(Modifier.align(Alignment.BottomEnd).offset(x = 3.dp, y = 3.dp).size(16.dp)
                 .background(MaterialTheme.colorScheme.background, CircleShape).padding(3.dp)

@@ -46,7 +46,8 @@ import kotlinx.coroutines.delay
 import java.util.Locale
 
 private enum class AuthMode(val label: String) { Login("登录"), Register("注册"), Reset("重置密码") }
-private val AuthGreen = Color(0xFF20B997)
+private val AuthOnGreen: Color @Composable get() = if (LocalQingjian.current?.night == true) Color(0xFF192735) else Color.White
+private val AuthGreen: Color @Composable get() = LocalQingjian.current?.accent ?: Color(0xFF20B997)
 private val AuthShape = CatsCoMobileSpec.fieldShape
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -144,11 +145,12 @@ internal fun CatsCoAuthScreen(
     }
     BackHandler(enabled = mode != AuthMode.Login && !serverOpen && !state.busy) { changeMode(AuthMode.Login) }
     Box(Modifier.fillMaxSize().background(background).testTag("auth-screen")) {
-        if (!addingAccount) AuthFlowBackground(!imeVisible && focused == null && !serverOpen && !state.busy, dark, Modifier.fillMaxSize())
+        if (!addingAccount && LocalQingjian.current != null) QingjianSky(Modifier.fillMaxSize())
+        else if (!addingAccount) AuthFlowBackground(!imeVisible && focused == null && !serverOpen && !state.busy, dark, Modifier.fillMaxSize())
         Box(Modifier.fillMaxSize().then(if (addingAccount) Modifier else Modifier.systemBarsPadding().displayCutoutPadding())) {
             Column(
                 Modifier.fillMaxSize().imePadding().verticalScroll(scroll)
-                    .padding(start = 16.dp, end = 16.dp, top = if (addingAccount) 16.dp else 116.dp, bottom = 24.dp),
+                    .padding(start = 16.dp, end = 16.dp, top = if (addingAccount || imeVisible) 16.dp else if (LocalQingjian.current != null) 78.dp else 116.dp, bottom = 24.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
                 Surface(
@@ -160,7 +162,7 @@ internal fun CatsCoAuthScreen(
                 ) {
                     Column(Modifier.padding(start = 20.dp, end = 20.dp, top = 24.dp, bottom = 12.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                         if (!addingAccount) {
-                            CatsCoWordmark(Modifier.width(112.dp).height(23.dp))
+                            if (LocalQingjian.current != null) QingjianBrand(large = true) else CatsCoWordmark(Modifier.width(112.dp).height(23.dp))
                             Spacer(Modifier.height(30.dp))
                         }
                         if (mode == AuthMode.Reset) {
@@ -226,11 +228,11 @@ internal fun CatsCoAuthScreen(
                                 CatsCoButton(onClick = ::submit, enabled = !state.busy,
                                     modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("auth-submit"), shape = AuthShape,
                                     contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-                                    colors = ButtonDefaults.buttonColors(containerColor = AuthGreen, contentColor = Color.White,
-                                        disabledContainerColor = AuthGreen.copy(alpha = .65f), disabledContentColor = Color.White),
+                                    colors = ButtonDefaults.buttonColors(containerColor = AuthGreen, contentColor = AuthOnGreen,
+                                        disabledContainerColor = AuthGreen.copy(alpha = .65f), disabledContentColor = AuthOnGreen),
                                 ) {
                                     Text(if (state.busy && requestKind != "code") "${mode.label}中…" else mode.label,
-                                        Modifier.fillMaxWidth(), color = Color.White, fontSize = 15.sp, lineHeight = 20.sp,
+                                        Modifier.fillMaxWidth(), color = AuthOnGreen, fontSize = 15.sp, lineHeight = 20.sp,
                                         fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center)
                                 }
                             }
@@ -266,7 +268,7 @@ internal fun CatsCoAuthScreen(
                     showServerError = true
                     if (serverAddressError(serverDraft) == null) { server = serverDraft.trim(); serverOpen = false; keyboard?.hide(); focus.clearFocus() }
                 }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), shape = AuthShape,
-                    colors = ButtonDefaults.buttonColors(containerColor = AuthGreen, contentColor = Color.White)) { Text("完成", color = Color.White) }
+                    colors = ButtonDefaults.buttonColors(containerColor = AuthGreen, contentColor = AuthOnGreen)) { Text("完成", color = AuthOnGreen) }
                 onPreview?.let { openPreview ->
                     TextButton(onClick = { serverOpen = false; openPreview() }, enabled = !state.busy) { Text("进入调试预览", fontSize = 12.sp, color = muted) }
                 }

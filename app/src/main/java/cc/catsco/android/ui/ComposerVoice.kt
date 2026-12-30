@@ -170,6 +170,7 @@ internal fun VoiceInputOverlay(
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val compact = maxHeight < 500.dp
         if (backdrop != null) {
+            val hardware = androidx.compose.ui.platform.LocalView.current.isHardwareAccelerated
             Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().fillMaxHeight(1f / 3f)
                 .hazeEffect(state = backdrop, style = HazeStyle(
                     backgroundColor = colors.background,
@@ -177,6 +178,7 @@ internal fun VoiceInputOverlay(
                     blurRadius = 18.dp,
                     fallbackTint = HazeTint(colors.background.copy(alpha = .56f)),
                 )) {
+                    if (!hardware) blurEnabled = false
                     mask = Brush.verticalGradient(0f to Color.Transparent, .18f to Color.Black)
                 })
         }

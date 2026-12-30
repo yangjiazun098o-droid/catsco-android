@@ -30,8 +30,25 @@ private val Dark = darkColorScheme(primary = Color(0xFF7BE0C1), onPrimary = Colo
     surfaceContainerLowest = Color(0xFF0F0F0F), surfaceContainerLow = Color(0xFF1A1A1A),
     surfaceContainer = Color(0xFF1A1A1A), surfaceContainerHigh = Color(0xFF232325),
     surfaceContainerHighest = Color(0xFF2A2A2C))
-@Composable fun CatsCoTheme(dark: Boolean = false, content: @Composable () -> Unit) {
-    MaterialTheme(colorScheme = if (dark) Dark else Light, typography = CatsCoTypography, content = content)
+@Composable fun CatsCoTheme(dark: Boolean = false, appearance: String = "system", content: @Composable () -> Unit) {
+    val scene = QingjianScene.from(appearance)
+    val colors = androidx.compose.runtime.remember(scene, dark) {
+        val base = if (dark) Dark else Light
+        if (scene == null) base else base.copy(
+            background = scene.paper, onBackground = scene.ink,
+            primary = scene.accent, onPrimary = if (dark) Color(0xFF132C33) else Color.White,
+            secondary = scene.accent, onSecondary = if (dark) Color(0xFF132C33) else Color.White,
+            surface = scene.card, onSurface = scene.ink, onSurfaceVariant = scene.muted,
+            surfaceContainerLow = scene.paper, surfaceContainerLowest = scene.card,
+            surfaceContainer = scene.wash, surfaceContainerHigh = scene.card, surfaceContainerHighest = scene.wash,
+            secondaryContainer = scene.wash, onSecondaryContainer = scene.ink, tertiary = scene.muted,
+            surfaceVariant = scene.wash, outline = scene.muted, outlineVariant = scene.line,
+            surfaceBright = scene.card, surfaceDim = scene.wash,
+        )
+    }
+    androidx.compose.runtime.CompositionLocalProvider(LocalQingjian provides scene) {
+        MaterialTheme(colorScheme = colors, typography = CatsCoTypography, content = content)
+    }
 }
 
 private val CatsCoTypography = Typography(
